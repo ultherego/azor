@@ -499,7 +499,7 @@ func (g gapTimes) add(r Record, from, to time.Time) {
 func (g gapTimes) describe(total, recorded float64) string {
 	parts := []string{"recorded " + fmtSecs(int64(recorded))}
 	rest := total - recorded
-	for _, n := range []string{"suspended", "computer off", "Azor not running", "Azor paused", "Azor interrupted", "not saved"} {
+	for _, n := range []string{"before Azor's first record", "suspended", "computer off", "Azor not running", "Azor paused", "Azor interrupted", "not saved"} {
 		if v := min(g[n], max(rest, 0)); v >= 1 {
 			parts = append(parts, n+" "+fmtSecs(int64(v)))
 			rest -= v
@@ -645,6 +645,9 @@ func cmdRange(w io.Writer, args []string) error {
 				rawSince(dataDir()).Format("2006-01-02"), fmtSecs(int64(older)))
 		} else {
 			fmt.Fprintf(w, "%d samples, about %.0f%% of the range covered (averages weighted by time)\n", all.n, min(pct, 100))
+		}
+		if first := firstRecord(dataDir()); first > 0 && from.Unix() < first {
+			gaps["before Azor's first record"] = float64(min(first, to.Unix()) - from.Unix())
 		}
 		fmt.Fprintln(w, "  time:", gaps.describe(total, covered+older))
 		if covered > 0 {

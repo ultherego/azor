@@ -484,6 +484,48 @@ func rawSince(dir string) time.Time {
 	return t
 }
 
+// firstRecord is the time of the oldest record kept: the long-term history
+// is written oldest first, and before it come the day files. 0 when empty.
+func firstRecord(dir string) int64 {
+	paths := []string{filepath.Join(dir, historyFile)}
+	for _, n := range dayFiles(dir) {
+		paths = append(paths, filepath.Join(dir, n))
+	}
+	for _, p := range paths {
+		if t := firstTime(p); t > 0 {
+			return t
+		}
+	}
+	return 0
+}
+
+func firstTime(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		var r struct {
+			T    int64  `json:"t"`
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(sc.Bytes(), &r) != nil || r.T <= 0 {
+			continue
+		}
+		switch r.Type { // a summary is stored at its end
+		case "hour":
+			return r.T - 3600
+		case "day":
+			return dayStart(r.T - 1)
+		}
+		return r.T
+	}
+	return 0
+}
+
 // dayStart is the local midnight that begins the day of t.
 func dayStart(t int64) int64 {
 	y, m, d := time.Unix(t, 0).Date()

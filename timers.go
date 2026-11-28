@@ -468,7 +468,10 @@ func cmdTimers(w io.Writer) error {
 			}
 			stat += fmt.Sprintf("+%d failed in older records", h.older)
 		}
-		took := fmt.Sprintf("%ds", t.Dur)
+		took := fmtSecs(t.Dur)
+		if t.Result == "running" {
+			took = "-" // not over yet
+		}
 		if t.Dur == 0 && (t.Before || t.Result == "unknown" || t.Result == "unavailable" || t.Result == "other run" || t.Last == 0) {
 			took = "-" // systemd forgets the length at a reboot
 			if h.last == t.Last && h.took > 0 {

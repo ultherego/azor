@@ -41,7 +41,7 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 ## Reading the output
 
 ### Coverage, gaps and missing data
-- "N% of the range covered": the rest has no data. The `time:` line splits it into recorded, suspended, computer off, Azor not running, Azor paused, Azor interrupted, not saved and unknown; `data per group` tells which sensors had readings in the recorded time. A desktop is switched off, suspended or logged out; that is normal, but it means "nothing recorded", not "nothing happened".
+- "N% of the range covered": the rest has no data. The `time:` line splits it into recorded, before Azor's first record (nothing was measured yet), suspended, computer off, Azor not running, Azor paused, Azor interrupted, not saved and unknown; `data per group` tells which sensors had readings in the recorded time. A desktop is switched off, suspended or logged out; that is normal, but it means "nothing recorded", not "nothing happened".
 - `BOOT`: a new boot; the time before it was off or without data. "the previous boot ended without a recorded shutdown": nothing was written at its end. It can be a power loss, a reset, a freeze, or Azor ended without a chance to write; it is not proof of a crash, so do not call it one.
 - `sleep … resumed after N suspended`: measured from the boot clock, so the length is exact.
 - `INTR`: Azor itself ended without stopping while the system kept running. `stop` / "system shutting down": an orderly end.

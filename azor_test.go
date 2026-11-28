@@ -1836,6 +1836,9 @@ func TestReadHistoryJoinsStores(t *testing.T) {
 	if err != nil || !used {
 		t.Fatal(used, err)
 	}
+	if f := firstRecord(dir); f != d1.Unix() { // the daily summary of d1 begins at its midnight
+		t.Fatal(time.Unix(f, 0))
+	}
 	if weights["day"] != 86400 || weights["hour"] != 5400 || weights["sample"] != 20 || events != 1 {
 		t.Fatal(weights, events)
 	}
@@ -1844,6 +1847,13 @@ func TestReadHistoryJoinsStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	if out := w.String(); !strings.Contains(out, "2 samples and 3 hourly or daily summaries") || !strings.Contains(out, "computer off") {
+		t.Fatal(out)
+	}
+	w.Reset()
+	if err := cmdRange(&w, []string{d1.Add(-12 * time.Hour).Format("2006-01-02 15:04"), d1.Add(time.Hour).Format("2006-01-02 15:04")}); err != nil {
+		t.Fatal(err)
+	}
+	if out := w.String(); !strings.Contains(out, "before Azor's first record 12h0m0s") {
 		t.Fatal(out)
 	}
 	w.Reset()
