@@ -321,7 +321,12 @@ func cmdProblems(w io.Writer, args []string) error {
 		line := fmt.Sprintf("  alert %s: %dx", l, a.n)
 		if len(a.secs) > 0 {
 			sort.Slice(a.secs, func(i, j int) bool { return a.secs[i] < a.secs[j] })
-			line += fmt.Sprintf(", median %s, highest %.0f %s", fmtSecs(a.secs[len(a.secs)/2]), a.peak, u)
+			n := len(a.secs)
+			med := a.secs[n/2]
+			if n%2 == 0 { // an even count: halfway between the middle two
+				med = (a.secs[n/2-1] + a.secs[n/2]) / 2
+			}
+			line += fmt.Sprintf(", median %s, highest %.0f %s", fmtSecs(med), a.peak, u)
 		}
 		if top, n := topOf(a.procs); n > 0 {
 			line += fmt.Sprintf(", most often busiest: %s (%d of %d snapshots)", top, n, sumOf(a.procs))

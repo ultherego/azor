@@ -127,6 +127,10 @@ func TestTimes(t *testing.T) {
 	if err != nil || !to.Equal(late) || f.Day() != 24 || f.Hour() != 22 {
 		t.Fatal("22:00 01:00 at 00:30:", f, to, err)
 	}
+	f, to, err = parseRange("7d", "now", now) // a duration back from now
+	if err != nil || !to.Equal(now) || now.Sub(f) != 7*24*time.Hour {
+		t.Fatal("7d now:", f, to, err)
+	}
 	f, to, err = parseRange("09:00", "now", now)
 	if err != nil || to.Sub(f) != time.Hour {
 		t.Fatal(f, to, err)

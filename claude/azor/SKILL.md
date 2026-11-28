@@ -12,7 +12,7 @@ Azor is a small daemon that records the computer's state every few seconds, also
 | Question | Command |
 |---|---|
 | state now | `azor` |
-| a time range | `azor range 12:00 15:00`, `azor range "2026-01-31 22:00" now` |
+| a time range | `azor range 12:00 15:00`, `azor range "2026-01-31 22:00" now`, `azor range 6h` |
 | highest values | `azor peaks 24h` |
 | alerts, gaps, changes | `azor events 24h` |
 | problems now: reboot needed, out-of-memory kills, device errors, `.pacnew`, boot time | `azor health` |
@@ -74,6 +74,7 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 ### Timers and backups
 - A timer's result belongs to one run. "success (saved earlier)" or "(last known)" is a result Azor saw before a reboot for that same run.
 - "UNKNOWN: ran before boot, result not saved" means Azor never saw that run finish. "UNKNOWN: the service last ran from another start" means the service ran later from another timer or by hand; its result does not tell about this timer's run.
+- `took` is the length of the last run; `-` when systemd no longer knows it (after a reboot) and Azor did not see the run end. "+N failed in older records": failures from records that did not keep successes, so the share is unknown.
 - If a backup matters, check `azor timers` and the unit's own status; do not infer success from the absence of an alert.
 
 ### Boot and reboot

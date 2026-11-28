@@ -208,13 +208,25 @@ func knownRuns(dir string, now time.Time, days int) map[string]run {
 	return m
 }
 
-type runStat struct{ runs, failed int }
+type runStat struct {
+	runs, failed int
+	older        int   // failures in older records without a run time; their successes were not kept
+	last, took   int64 // the newest run seen and its length, when known
+}
 
 // runHistory counts the runs Azor saw per timer, each run once.
 func runHistory(dir string, from, to time.Time) map[string]runStat {
 	seen, out := map[string]map[float64]bool{}, map[string]runStat{}
 	loadAll(dir, from, to, func(r Record) {
-		if r.Type != "event" || r.Kind != "timer" || r.Val <= 0 || r.New == "" {
+		if r.Type != "event" || r.Kind != "timer" || r.New == "" {
+			return
+		}
+		if r.Val <= 0 {
+			if strings.HasPrefix(r.New, "failed") {
+				s := out[r.Key]
+				s.older++
+				out[r.Key] = s
+			}
 			return
 		}
 		if seen[r.Key] == nil {
@@ -226,6 +238,9 @@ func runHistory(dir string, from, to time.Time) map[string]runStat {
 		seen[r.Key][r.Val] = true
 		s := out[r.Key]
 		s.runs++
+		if v := int64(r.Val); v >= s.last {
+			s.last, s.took = v, r.Secs
+		}
 		if strings.HasPrefix(r.New, "failed") {
 			s.failed++
 		}
@@ -445,7 +460,22 @@ func cmdTimers(w io.Writer) error {
 		if h.runs > 0 {
 			stat = fmt.Sprintf("%d run%s, %d failed", h.runs, map[bool]string{true: "", false: "s"}[h.runs == 1], h.failed)
 		}
-		fmt.Fprintf(w, "  %-34s %-6s %-12s %-12s %5ds  %-16s %s\n", clean(t.Name), scope, at(t.Last), at(t.Next), t.Dur, stat, clean(res))
+		if h.older > 0 {
+			if stat == "-" {
+				stat = ""
+			} else {
+				stat += ", "
+			}
+			stat += fmt.Sprintf("+%d failed in older records", h.older)
+		}
+		took := fmt.Sprintf("%ds", t.Dur)
+		if t.Dur == 0 && (t.Before || t.Result == "unknown" || t.Result == "unavailable" || t.Result == "other run" || t.Last == 0) {
+			took = "-" // systemd forgets the length at a reboot
+			if h.last == t.Last && h.took > 0 {
+				took = fmtSecs(h.took)
+			}
+		}
+		fmt.Fprintf(w, "  %-34s %-6s %-12s %-12s %6s  %-16s %s\n", clean(t.Name), scope, at(t.Last), at(t.Next), took, stat, clean(res))
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ const usage = `azor - desktop telemetry recorder
 Usage:
   azor                      current state
   azor range FROM TO        what happened in a time range
+  azor range DURATION       the same until now (e.g. 6h, 7d)
   azor peaks [DURATION]     highest values (default 24h)
   azor events [DURATION]    alerts, gaps and starts (default 24h)
   azor status               daemon health and storage

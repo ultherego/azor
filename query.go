@@ -217,7 +217,9 @@ func parseTime(s string, now time.Time) (time.Time, error) {
 }
 
 func parseRange(a, b string, now time.Time) (from, to time.Time, err error) {
-	if from, err = parseTime(a, now); err != nil {
+	if d, e := parseSpan(a); e == nil && d > 0 { // "7d now": a duration back from now
+		from = now.Add(-d)
+	} else if from, err = parseTime(a, now); err != nil {
 		return
 	}
 	if to, err = parseTime(b, now); err != nil {
@@ -510,8 +512,11 @@ func (g gapTimes) describe(total, recorded float64) string {
 const memDef = 3
 
 func cmdRange(w io.Writer, args []string) error {
+	if len(args) == 1 { // azor range 6h: until now
+		args = []string{args[0], "now"}
+	}
 	if len(args) != 2 {
-		return fmt.Errorf("usage: azor range FROM TO")
+		return fmt.Errorf("usage: azor range FROM TO, or azor range DURATION")
 	}
 	now := time.Now()
 	from, to, err := parseRange(args[0], args[1], now)
