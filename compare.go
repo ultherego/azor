@@ -222,7 +222,7 @@ func cmdProblems(w io.Writer, args []string) error {
 	}
 	alerts := map[string]*alertStat{}
 	runs, fails, oldFails := map[string]map[float64]bool{}, map[string]int{}, map[string]int{}
-	var logouts []int64
+	var logouts, stops, starts []int64
 	unitFails := map[string][]int64{}
 	units, counts := map[string]int{}, map[string]int{}
 	var resumes []int64
@@ -267,13 +267,32 @@ func cmdProblems(w io.Writer, args []string) error {
 			if r.Key == "display server" && r.New == "ended" {
 				logouts = append(logouts, r.T)
 			}
-		case r.Kind == "stop" || r.Kind == "shutdown": // Azor stops with the session or the system
+		case r.Kind == "shutdown":
 			logouts = append(logouts, r.T)
+		case r.Kind == "stop": // a session end only if Azor did not start again soon: see below
+			stops = append(stops, r.T)
+		case r.Kind == "start":
+			starts = append(starts, r.T)
 		case r.Kind == "unexpected_boot" || r.Kind == "interrupted" || r.Kind == "lost" || r.Kind == "boot":
 			counts[r.Kind]++
 		}
 	}); err != nil {
 		return err
+	}
+	// A stop of Azor followed by a start within a minute is a restart of Azor
+	// alone (an update, a new configuration): the desktop went on. A stop
+	// with no start soon after is Azor stopping with the user's session.
+	for _, t := range stops {
+		restarted := false
+		for _, st := range starts {
+			if st >= t && st-t <= 60 {
+				restarted = true
+				break
+			}
+		}
+		if !restarted && t < to.Unix()-60 { // a stop in the last minute cannot be told yet
+			logouts = append(logouts, t)
+		}
 	}
 	atLogout := 0
 	together := map[int64][]string{}          // failures at the same minute without a recorded session end
@@ -376,7 +395,7 @@ func cmdProblems(w io.Writer, args []string) error {
 		}
 	}
 	if atLogout > 0 {
-		fmt.Fprintf(w, "  (%d service failures at a recorded end of a desktop session or of the system are left out: services stop with their session)\n", atLogout)
+		fmt.Fprintf(w, "  (%d service failures at a recorded end of a desktop session or of the system are left out: services stop with their session; a restart of Azor alone does not count)\n", atLogout)
 	}
 	if after > 0 {
 		any = true

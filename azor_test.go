@@ -1870,3 +1870,104 @@ func TestTrimHistoryHoursByWholeDays(t *testing.T) {
 		t.Fatal(kept)
 	}
 }
+
+func TestProblemsAzorRestartHidesNothing(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	os.MkdirAll(dataDir(), 0o700)
+	at := time.Now().Add(-time.Hour).Unix()
+	appendRecord(dataDir(), Record{T: at - 10, Type: "event", Kind: "unit", Key: "other.service", New: "failed"})
+	appendRecord(dataDir(), Record{T: at, Type: "event", Kind: "stop"}) // only Azor restarts
+	appendRecord(dataDir(), Record{T: at + 1, Type: "event", Kind: "start"})
+	var w strings.Builder
+	if err := cmdProblems(&w, []string{"1d"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := w.String(); !strings.Contains(out, "other.service failed 1x") || strings.Contains(out, "left out") {
+		t.Fatal(out)
+	}
+}
+
+func TestSummariesLookAtTheWholeDay(t *testing.T) {
+	dir := t.TempDir()
+	d := time.Date(2026, 1, 10, 0, 0, 0, 0, time.Local)
+	appendAll(filepath.Join(dir, historyFile), []Record{
+		{T: d.Add(10 * time.Hour).Unix(), Type: "hour", Secs: 3600, Avg: map[string]float64{"cpu": 80}}, // 09:00-10:00
+		{T: d.AddDate(0, 0, 1).Unix(), Type: "day", Secs: 3600, Avg: map[string]float64{"cpu": 80}},
+	})
+	from, to := d.Add(15*time.Hour), d.Add(16*time.Hour)
+	got := 0.0
+	loadSummaries(dir, from, to, func(r Record, length float64) {
+		got += overlap(r.T, length, from, to) * float64(r.Secs) / length
+	})
+	if got != 0 {
+		t.Fatalf("the afternoon got %.0f s of the morning", got)
+	}
+}
+
+func TestSummariesReachALongDay(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Warsaw")
+	if err != nil {
+		t.Skip("no time zone data")
+	}
+	old := time.Local
+	time.Local = loc
+	defer func() { time.Local = old }()
+	dir := t.TempDir()
+	d := time.Date(2026, 10, 25, 0, 0, 0, 0, loc) // 25 hours: the clock goes back
+	appendAll(filepath.Join(dir, historyFile), []Record{{T: d.AddDate(0, 0, 1).Unix(), Type: "day", Secs: 90000, Avg: map[string]float64{"cpu": 1}}})
+	n := 0
+	loadSummaries(dir, d, d.Add(30*time.Minute), func(r Record, length float64) {
+		if length != 25*3600 {
+			t.Fatal(length)
+		}
+		n++
+	})
+	if n != 1 {
+		t.Fatal("the daily summary of a 25-hour day was not found")
+	}
+}
+
+func TestSummarizeSplitsDaysAtMidnight(t *testing.T) {
+	dir := t.TempDir()
+	d := time.Date(2026, 11, 10, 0, 0, 0, 0, time.Local)
+	writeDay(t, dir, "2026-11-10.jsonl", []Record{
+		{T: d.Unix(), Type: "sample", Secs: 10, Avg: map[string]float64{"cpu": 1}}, // mostly 9 November
+		{T: d.Add(12 * time.Hour).Unix(), Type: "sample", Secs: 10, Avg: map[string]float64{"cpu": 50}},
+	})
+	recs, err := summarize(filepath.Join(dir, "2026-11-10.jsonl"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	days := map[int64]float64{}
+	for _, r := range recs {
+		if r.Type == "day" {
+			days[r.T] = r.Avg["cpu"]
+		}
+	}
+	if days[d.Unix()] != 1 || days[d.AddDate(0, 0, 1).Unix()] != 50 || len(days) != 2 {
+		t.Fatal(days)
+	}
+}
+
+type failingReader struct{ data string }
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.data == "" {
+		return 0, errors.New("read error")
+	}
+	n := copy(p, f.data)
+	f.data = f.data[n:]
+	return n, nil
+}
+
+func TestDropTailKeepsFileOnReadError(t *testing.T) {
+	r := &failingReader{data: `{"v":1,"t":1,"type":"hour"}` + "\n"}
+	if _, err := tailCut(r, "2026-01-10.jsonl"); err == nil {
+		t.Fatal("a read error was taken for the end of the file")
+	}
+	cut, err := tailCut(strings.NewReader(`{"v":1,"t":1,"type":"hour"}`+"\n"+`{"v":1,"t":2`), "x")
+	if err != nil || cut != 28 {
+		t.Fatal(cut, err)
+	}
+}

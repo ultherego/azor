@@ -160,8 +160,9 @@ scenario_longterm() {
 	local c; c=$(az compare update)
 	echo "$c" | sed 's/^/      /' | head -12
 	check "compare finds the update" grep -q 'linux-test\|upgraded 3' <<<"$c"
-	# about 48: the hour of the update mixes minutes from before and after it
-	check "compare shows the warmer CPU (40 -> about 48)" grep -qE 'CPU temperature C +40\.0 +4(7\.[5-9]|8\.0)' <<<"$c"
+	# about 40 and 48: the hour of the update mixes minutes from before and
+	# after it, by how far into its hour the update fell
+	check "compare shows the warmer CPU (about 40 -> about 48)" grep -qE 'CPU temperature C +40\.[0-4] +4(7\.[5-9]|8\.0)' <<<"$c"
 	local p; p=$(az problems)
 	echo "$p" | sed 's/^/      /'
 	check "problems counts the alerts" grep -qE 'memory stall: 3x' <<<"$p"
@@ -169,7 +170,8 @@ scenario_longterm() {
 	check "problems counts the failed run" grep -q 'backup: 1 failed of 3' <<<"$p"
 	check "snapshots of removed days are listed from the history" test "$(az snapshots 30d | grep -c 'psi_memory')" = 3
 	start; stopd
-	check "summing up is not repeated" test "$(grep -c '"type":"day"' "$H/state/azor/history.jsonl")" -le 4
+	check "summing up is not repeated" test -z "$(grep -oE '"t":[0-9]+,"type":"(day|hour)".*"src":"[^"]+"' "$H/state/azor/history.jsonl" | sed -E 's/^("t":[0-9]+,"type":"[a-z]+").*("src":"[^"]+")$/\1 \2/' | sort | uniq -d)"
+	check "daily summaries are split at midnight" test "$(grep -c '"type":"day"' "$H/state/azor/history.jsonl")" -ge 3
 }
 
 lacks() { ! grep -qiE "$1" <<<"$2"; }

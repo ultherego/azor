@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -84,8 +85,7 @@ func summarize(path string, interval float64) (out []Record, err error) {
 		return nil, err
 	}
 	defer f.Close()
-	hours := map[int64]*span{}
-	var day *span
+	hours, days := map[int64]*span{}, map[int64]*span{}
 	sp := &spans{fallback: interval}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
@@ -104,11 +104,14 @@ func summarize(path string, interval float64) (out []Record, err error) {
 				hours[h] = newSpan(h)
 			}
 			hours[h].add(r, secs)
-			if day == nil {
-				y, m, d := mid.Date()
-				day = newSpan(time.Date(y, m, d+1, 0, 0, 0, 0, mid.Location()).Unix())
+			// each sample to the day of its middle, like the hours: a file can
+			// begin with a sample that mostly lies before midnight
+			y, m, d := mid.Date()
+			e := time.Date(y, m, d+1, 0, 0, 0, 0, mid.Location()).Unix()
+			if days[e] == nil {
+				days[e] = newSpan(e)
 			}
-			day.add(r, secs)
+			days[e].add(r, secs)
 		case r.Type == "event" && longEvents[r.Kind]:
 			if r.Kind == "gap" || r.Kind == "boot" || r.Kind == "suspend" || r.Kind == "interrupted" || r.Kind == "lost" {
 				sp.cut()
@@ -128,8 +131,13 @@ func summarize(path string, interval float64) (out []Record, err error) {
 	for _, h := range keys {
 		out = append(out, hours[h].record("hour"))
 	}
-	if day != nil {
-		out = append(out, day.record("day"))
+	ends := make([]int64, 0, len(days))
+	for e := range days {
+		ends = append(ends, e)
+	}
+	sort.Slice(ends, func(i, j int) bool { return ends[i] < ends[j] })
+	for _, e := range ends {
+		out = append(out, days[e].record("day"))
 	}
 	return out, sc.Err()
 }
@@ -199,6 +207,19 @@ func dropTail(path, src string) error {
 		return err
 	}
 	defer f.Close()
+	cut, err := tailCut(f, src)
+	if err != nil { // a read error: leave the file as it is
+		return err
+	}
+	if i, err := f.Stat(); err != nil || i.Size() == cut {
+		return err
+	}
+	return f.Truncate(cut)
+}
+
+// tailCut finds where dropTail cuts: before the first line copied from src,
+// or after the last complete line.
+func tailCut(f io.Reader, src string) (int64, error) {
 	cut, end := int64(-1), int64(0)
 	mark := []byte(`"src":"` + src + `"}`) // the last field of a record
 	rd := bufio.NewReaderSize(f, 64<<10)
@@ -213,8 +234,11 @@ func dropTail(path, src string) error {
 		if err == bufio.ErrBufferFull {
 			continue
 		}
-		if err != nil { // the end; a last line without a newline is torn
+		if err == io.EOF { // the end; a last line without a newline is torn
 			break
+		}
+		if err != nil {
+			return 0, err
 		}
 		if cut < 0 && bytes.HasSuffix(bytes.TrimRight(tail, "\n"), mark) {
 			cut = end
@@ -224,10 +248,7 @@ func dropTail(path, src string) error {
 	if cut < 0 {
 		cut = end
 	}
-	if i, err := f.Stat(); err != nil || i.Size() == cut {
-		return err
-	}
-	return f.Truncate(cut)
+	return cut, nil
 }
 
 // diskUse is the size of the day files and of the long-term history.
@@ -476,15 +497,19 @@ func dayStart(t int64) int64 {
 // Hours are trimmed by whole days, so a day is never counted from both.
 func loadSummaries(dir string, from, to time.Time, fn func(r Record, length float64)) error {
 	hasHours := map[int64]bool{}
-	hi := to.Add(24 * time.Hour) // a summary is stored at its end
-	if err := loadLong(dir, from, hi, func(r Record) {
+	// Whole local days: a day's hours are looked for also before from, and a
+	// summary is stored at its end, up to the midnight after to (a day can
+	// have 23 or 25 hours).
+	lo := time.Unix(dayStart(from.Unix()), 0)
+	hi := time.Unix(dayStart(to.Unix()), 0).AddDate(0, 0, 1)
+	if err := loadLong(dir, lo, hi, func(r Record) {
 		if r.Type == "hour" {
 			hasHours[dayStart(r.T-1)] = true
 		}
 	}); err != nil {
 		return err
 	}
-	return loadLong(dir, from, hi, func(r Record) {
+	return loadLong(dir, lo, hi, func(r Record) {
 		switch r.Type {
 		case "hour":
 			fn(r, 3600)
