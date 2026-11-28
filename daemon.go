@@ -496,11 +496,13 @@ func runDaemon() error {
 		case <-stop:
 			os.Remove(stateFile())
 			cur.Last, cur.Stopped, cur.Shutdown = time.Now().Unix(), true, shuttingDown()
-			kind := "stop"
+			kind, why := "stop", ""
 			if cur.Shutdown {
 				kind = "shutdown"
+			} else if sessionEnding() {
+				why = "logout" // the user's services stop with the session
 			}
-			store(Record{T: cur.Last, Type: "event", Kind: kind})
+			store(Record{T: cur.Last, Type: "event", Kind: kind, New: why})
 			saveSession(dir, cur)
 			return nil
 		case <-tk.C:

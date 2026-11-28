@@ -380,6 +380,9 @@ func eventLine(r Record) string {
 	case "start":
 		return at + "  start  daemon started"
 	case "stop":
+		if r.New == "logout" {
+			return at + "  stop   daemon stopped: the user's session ended"
+		}
 		return at + "  stop   daemon stopped"
 	case "usb":
 		if r.New == "" {

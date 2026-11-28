@@ -1422,7 +1422,7 @@ func TestProblemsLeaveOutSessionEnds(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	os.MkdirAll(dataDir(), 0o700)
 	at := time.Now().Add(-time.Hour).Unix()
-	appendRecord(dataDir(), Record{T: at - 5, Type: "event", Kind: "stop"}) // Azor stopped with the session (e.g. X11)
+	appendRecord(dataDir(), Record{T: at - 5, Type: "event", Kind: "stop", New: "logout"}) // Azor stopped with the session (e.g. X11)
 	for _, u := range []string{"a.service", "b.service", "c.service"} {
 		appendRecord(dataDir(), Record{T: at, Type: "event", Kind: "unit", Key: u, New: "failed"})
 	}
@@ -1871,20 +1871,51 @@ func TestTrimHistoryHoursByWholeDays(t *testing.T) {
 	}
 }
 
-func TestProblemsAzorRestartHidesNothing(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	os.MkdirAll(dataDir(), 0o700)
-	at := time.Now().Add(-time.Hour).Unix()
-	appendRecord(dataDir(), Record{T: at - 10, Type: "event", Kind: "unit", Key: "other.service", New: "failed"})
-	appendRecord(dataDir(), Record{T: at, Type: "event", Kind: "stop"}) // only Azor restarts
-	appendRecord(dataDir(), Record{T: at + 1, Type: "event", Kind: "start"})
-	var w strings.Builder
-	if err := cmdProblems(&w, []string{"1d"}); err != nil {
-		t.Fatal(err)
+func TestProblemsAzorStopHidesNothing(t *testing.T) {
+	for _, restart := range []bool{true, false} { // a restart, and a stop of Azor alone with the desktop going on
+		for _, archived := range []bool{false, true} { // from the day file, and from the long-term copy once it is gone
+			t.Run(fmt.Sprint("restart=", restart, ",archived=", archived), func(t *testing.T) {
+				t.Setenv("XDG_STATE_HOME", t.TempDir())
+				t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+				dir := dataDir()
+				os.MkdirAll(dir, 0o700)
+				day := time.Now().AddDate(0, 0, -10)
+				at := time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, time.Local).Unix()
+				recs := []Record{
+					{T: at - 10, Type: "event", Kind: "unit", Key: "other.service", New: "failed"},
+					{T: at, Type: "event", Kind: "stop"},
+				}
+				if restart {
+					recs = append(recs, Record{T: at + 1, Type: "event", Kind: "start"})
+				}
+				name := day.Format("2006-01-02") + ".jsonl"
+				writeDay(t, dir, name, recs)
+				if archived {
+					if _, err := sumUp(dir, name, 10); err != nil {
+						t.Fatal(err)
+					}
+					os.Remove(filepath.Join(dir, name))
+					writeDay(t, dir, time.Now().Format("2006-01-02")+".jsonl", nil) // the day files begin today
+				}
+				var w strings.Builder
+				if err := cmdProblems(&w, []string{"30d"}); err != nil {
+					t.Fatal(err)
+				}
+				if out := w.String(); !strings.Contains(out, "other.service failed 1x") || strings.Contains(out, "left out") {
+					t.Fatal(out)
+				}
+			})
+		}
 	}
-	if out := w.String(); !strings.Contains(out, "other.service failed 1x") || strings.Contains(out, "left out") {
-		t.Fatal(out)
+}
+
+func TestStopAtLogoutIsKeptLongTerm(t *testing.T) {
+	r := Record{T: time.Now().Unix(), Type: "event", Kind: "stop", New: "logout"}
+	if l := eventLine(r); !strings.Contains(l, "session ended") {
+		t.Fatal(l)
+	}
+	if !longEvents["stop"] || !longEvents["start"] {
+		t.Fatal("stop and start must reach the long-term history")
 	}
 }
 

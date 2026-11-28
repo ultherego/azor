@@ -96,10 +96,16 @@ func startEvents(prev runInfo, known bool, boot string, now, last int64, gapAfte
 }
 
 // shuttingDown tells whether the whole system is going down.
-func shuttingDown() bool {
+func shuttingDown() bool { return managerStopping("--system") }
+
+// sessionEnding tells whether the user's service manager is stopping: the
+// user's last session ended (a logout), not only Azor.
+func sessionEnding() bool { return managerStopping("--user") }
+
+func managerStopping(which string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	b, _ := exec.CommandContext(ctx, "systemctl", "--system", "is-system-running").Output()
+	b, _ := exec.CommandContext(ctx, "systemctl", which, "is-system-running").Output()
 	return strings.TrimSpace(string(b)) == "stopping"
 }
 

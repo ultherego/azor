@@ -27,6 +27,7 @@ setup() {
 	cat >"$H/bin/systemctl" <<'S'
 #!/bin/sh
 [ "$*" = "--system is-system-running" ] && { cat "$(dirname "$0")/system-state" 2>/dev/null || echo running; exit 0; }
+[ "$*" = "--user is-system-running" ] && { cat "$(dirname "$0")/user-state" 2>/dev/null || echo running; exit 0; }
 exit 1
 S
 	chmod +x "$H/bin/systemctl"
@@ -87,6 +88,17 @@ scenario_boot() {
 	start; stopd
 	check "an unrecorded end of a boot is reported" has 'without a recorded shutdown'
 	check "it is not called a freeze or crash" test "$(events | grep -ciE 'freeze[^,]|crash')" = 0
+}
+
+scenario_logout() {
+	echo "== a logout is told from a stop of Azor alone"
+	setup logout; start
+	stopd # Azor alone: the session goes on
+	check "a stop of Azor alone is not a logout" test "$(count 'session ended')" = 0
+	start
+	echo stopping >"$H/bin/user-state"; stopd; rm -f "$H/bin/user-state"
+	check "a logout is recorded" has "daemon stopped: the user's session ended"
+	check "it is not a shutdown" test "$(count 'system shutting down')" = 0
 }
 
 scenario_suspend() {
@@ -273,7 +285,7 @@ scenario_json() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot suspend snapshot snapshot_config longterm space journal skill compare_raw json)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout suspend snapshot snapshot_config longterm space journal skill compare_raw json)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
