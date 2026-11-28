@@ -1669,12 +1669,17 @@ func TestCompareIdleNote(t *testing.T) {
 		return p
 	}
 	var b bytes.Buffer
-	printCompare(&b, "t", mk(7200), mk(60))
+	printCompare(&b, "t", beforeAfter, mk(7200), mk(60))
 	if !strings.Contains(b.String(), "need 10 minutes of idle data") {
 		t.Fatal(b.String())
 	}
 	b.Reset()
-	printCompare(&b, "t", mk(7200), mk(3600))
+	printCompare(&b, "t", beforeAfter, mk(7200), mk(3600))
+	var c strings.Builder
+	printCompare(&c, "Two ranges", [2]string{"first", "second"}, mk(7200), mk(3600))
+	if !strings.Contains(c.String(), "  first  ") || !strings.Contains(c.String(), "  second ") || strings.Contains(c.String(), "before") {
+		t.Fatal(c.String())
+	}
 	if strings.Contains(b.String(), "need 10 minutes") || !strings.Contains(b.String(), "40.0        40.0") {
 		t.Fatal(b.String())
 	}

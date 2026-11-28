@@ -63,12 +63,16 @@ func avgOf(s *span, k string) (float64, bool) {
 	return 0, false
 }
 
-func printCompare(w io.Writer, title string, a, b period) {
+var beforeAfter = [2]string{"before", "after"}
+
+// printCompare puts two periods side by side; names label them ("before",
+// "after" for an update or a reboot, "first", "second" for two ranges).
+func printCompare(w io.Writer, title string, names [2]string, a, b period) {
 	fmt.Fprintln(w, title)
 	for _, p := range []struct {
 		name string
 		p    period
-	}{{"before", a}, {"after", b}} {
+	}{{names[0], a}, {names[1], b}} {
 		src := "samples"
 		if p.p.hourly {
 			src = "partly hourly or daily summaries"
@@ -83,7 +87,7 @@ func printCompare(w io.Writer, title string, a, b period) {
 		fmt.Fprintln(w, "  note: the idle columns need 10 minutes of idle data on each side; shown as -")
 	}
 	fmt.Fprintf(w, "  %-28s %21s %23s\n", "metric (average)", "all time", "idle only")
-	fmt.Fprintf(w, "  %-28s %10s %10s %11s %11s\n", "", "before", "after", "before", "after")
+	fmt.Fprintf(w, "  %-28s %10s %10s %11s %11s\n", "", names[0], names[1], names[0], names[1])
 	for _, k := range compareKeys {
 		x, ok1 := avgOf(a.all, k)
 		y, ok2 := avgOf(b.all, k)
@@ -149,7 +153,7 @@ func cmdCompare(w io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
-		printCompare(w, fmt.Sprintf("Before and after the last update, %s (%s)", at.Format("2006-01-02 15:04"), what), a, b)
+		printCompare(w, fmt.Sprintf("Before and after the last update, %s (%s)", at.Format("2006-01-02 15:04"), what), beforeAfter, a, b)
 	case len(args) == 1 && args[0] == "boots":
 		var boots []time.Time
 		if err := loadAll(dir, now.AddDate(0, 0, -keepDays), now, func(r Record) {
@@ -173,7 +177,7 @@ func cmdCompare(w io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
-		printCompare(w, "The previous boot and this one", a, b)
+		printCompare(w, "The previous boot and this one", beforeAfter, a, b)
 	case len(args) == 4:
 		f1, t1, err := parseRange(args[0], args[1], now)
 		if err != nil {
@@ -191,7 +195,7 @@ func cmdCompare(w io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
-		printCompare(w, "Two ranges", a, b)
+		printCompare(w, "Two ranges", [2]string{"first", "second"}, a, b)
 	default:
 		return fmt.Errorf("usage: azor compare update | boots | FROM1 TO1 FROM2 TO2")
 	}
