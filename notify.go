@@ -51,7 +51,10 @@ func (n alertNotifier) alert(r Record, wait bool) {
 	}
 }
 
-var notifyLine = regexp.MustCompile(`^\s*notify\s*=`)
+var (
+	notifyLine    = regexp.MustCompile(`^\s*notify\s*=`)
+	notifyExample = regexp.MustCompile(`^#notify\s*=`)
+)
 
 // cmdNotify shows, switches or tests the notifications.
 func cmdNotify(w io.Writer, args []string) error {
@@ -124,6 +127,11 @@ func setConfigLine(p, line string) error {
 				lines[i] = "" // a second notify line would win over the first
 				continue
 			}
+			lines[i], done = line, true
+		}
+	}
+	for i, l := range lines { // no setting yet: in place of the sample's example
+		if !done && notifyExample.MatchString(l) {
 			lines[i], done = line, true
 		}
 	}

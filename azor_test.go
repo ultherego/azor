@@ -2211,3 +2211,14 @@ func TestNotifyIsOffByDefaultAndSwitchedInTheUserFile(t *testing.T) {
 		t.Fatal(w.String())
 	}
 }
+
+func TestNotifyOnReplacesTheSampleExample(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "azor.conf")
+	os.WriteFile(p, []byte("# comment\n#notify = alerts\n\n#alert.mem = off\n"), 0o644)
+	if err := setConfigLine(p, "notify = alerts"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "# comment\nnotify = alerts\n\n#alert.mem = off\n" {
+		t.Fatalf("%q", b)
+	}
+}
