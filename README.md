@@ -61,6 +61,10 @@ alert.cpu_temp = 85
 
 Apply it with `systemctl --user restart azor`.
 
+### Desktop notifications (optional)
+
+Off by default. `azor notify on` makes the recorder show a desktop notification when an alert starts (the same alert at most once in 10 minutes); `azor notify off` stops it, `azor notify test` sends a test. Needs `notify-send` (libnotify).
+
 ## Security
 
 See [SECURITY.md](SECURITY.md): what Azor never reads, how names are made safe for Claude, and how to report a problem.

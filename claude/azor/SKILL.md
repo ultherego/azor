@@ -25,6 +25,7 @@ Azor is a small daemon that records the computer's state every few seconds, also
 | what this computer can measure | `azor hardware` |
 | is Azor itself working, how much disk its history uses | `azor status`, `systemctl --user status azor` |
 | settings in use, configuration files it watches | `azor config`, `azor files` |
+| whether alerts also show as desktop notifications (off by default; switch with `azor notify on\|off` only when the user asks) | `azor notify` |
 | raw records (may name programs and files; ask before sharing them) | `azor export 1h` |
 
 HH:MM means its latest past occurrence; a range of HH:MM times under a day that reaches past now ends now (`azor range 12:00 15:00` at 14:00 is today 12:00 until now, and says so). Check the `Range` line for the dates actually used. Durations such as `24h` or `7d` count back from now. Every sample is kept for the retention (7 days by default); older periods have hourly summaries for 30 days and daily ones for 90 days. `azor range`, `peaks`, `compare` and `events` read them for the part of a range before the oldest samples and say so ("N samples and M hourly or daily summaries"); summaries hold averages, peaks and events, but no processes, services or idle split. All history stays under `max_disk` (200 MB by default); when it would not, the oldest days lose their samples early and, if still needed, the oldest summaries go.

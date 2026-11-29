@@ -350,6 +350,7 @@ func runDaemon() error {
 	var hl *health
 	var dt *desktop
 	var lg *logins
+	notified := alertNotifier{}
 	if cfg.on("desktop") {
 		dt = newDesktop()
 		lg = newLogins()
@@ -585,6 +586,9 @@ func runDaemon() error {
 			store(e)
 			if e.Kind == "alert" {
 				fired = append(fired, e.Key)
+				if cfg.Notify {
+					notified.alert(e, false)
+				}
 			}
 		}
 		st.Alerts = nil // this cycle's alerts, also for a snapshot taken now

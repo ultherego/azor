@@ -2166,3 +2166,48 @@ func TestProblemsLeaveOutFailuresAtALogoutWithLingering(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestNotifyShowsEachAlertOnceInAWhile(t *testing.T) {
+	var got []string
+	old := sendNotify
+	sendNotify = func(title, body string) error { got = append(got, title+" | "+body); return nil }
+	t.Cleanup(func() { sendNotify = old })
+	n := alertNotifier{}
+	at := time.Date(2026, 3, 10, 12, 0, 0, 0, time.Local).Unix()
+	n.alert(Record{T: at, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 91}, true)
+	n.alert(Record{T: at + 60, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 92}, true)    // too soon
+	n.alert(Record{T: at + 60, Type: "event", Kind: "clear", Key: "cpu_temp", Val: 92}, true)    // not an alert
+	n.alert(Record{T: at + 120, Type: "event", Kind: "alert", Key: "gpu_temp", Val: 95}, true)   // another one
+	n.alert(Record{T: at + 11*60, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 93}, true) // later again
+	if len(got) != 3 || !strings.HasPrefix(got[0], "Azor: ") || !strings.Contains(got[0], "91.0") || !strings.Contains(got[2], "93.0") {
+		t.Fatal(got)
+	}
+}
+
+func TestNotifyIsOffByDefaultAndSwitchedInTheUserFile(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("PATH", t.TempDir()) // no systemctl: only the hint is printed
+	if c, _ := loadConfig(); c.Notify {
+		t.Fatal("notifications must be off by default")
+	}
+	var w strings.Builder
+	if err := cmdNotify(&w, []string{"on"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, warn := loadConfig(); !c.Notify || len(warn) > 0 {
+		t.Fatal("on did not switch it on", warn)
+	}
+	p := filepath.Join(cfgHome, "azor", "azor.conf")
+	os.WriteFile(p, []byte("top = 3\nnotify = alerts\n# notify = off is only a comment\nnotify = alerts\n"), 0o644)
+	if err := cmdNotify(&w, []string{"off"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if c, _ := loadConfig(); c.Notify || c.TopN != 3 || strings.Count(string(b), "notify = off") != 2 {
+		t.Fatalf("off: %q", b)
+	}
+	if !strings.Contains(w.String(), "systemctl --user restart azor") {
+		t.Fatal(w.String())
+	}
+}

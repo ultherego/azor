@@ -34,6 +34,7 @@ Usage:
   azor files                detected configuration files
   azor config               effective configuration
   azor daemon               run the collector (used by systemd)
+  azor notify [on|off|test] desktop notifications for alerts (off by default)
 
 Times: HH:MM, "YYYY-MM-DD HH:MM", or now. Durations: 30m, 6h, 72h, 7d.
 `
@@ -107,6 +108,8 @@ func main() {
 		err = cmdConfig(os.Stdout)
 	case "daemon":
 		err = runDaemon()
+	case "notify":
+		err = cmdNotify(os.Stdout, args)
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:

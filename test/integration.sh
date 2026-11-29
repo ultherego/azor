@@ -128,6 +128,28 @@ scenario_logout_lingering() {
 	stopd
 }
 
+scenario_notify() {
+	echo "== notify: off by default; once on, an alert becomes one desktop notification"
+	EXTRA="alert.mem = 1" setup notify
+	printf '#!/bin/sh
+printf "%%s\n" "$*" >>"$(dirname "$0")/notified"
+' >"$H/bin/notify-send"
+	chmod +x "$H/bin/notify-send"
+	start; waitfor "alert" has 'ALERT'; stopd
+	check "nothing is sent while it is off" test ! -e "$H/bin/notified"
+	az notify on >/dev/null
+	check "on is written to the user's file" grep -qx 'notify = alerts' "$H/cfg/azor/azor.conf"
+	notify_on() { az notify | grep -E 'on \(alerts\)' >/dev/null; }
+	check "status says on" notify_on
+	start; waitfor "notification" test -s "$H/bin/notified"; sleep 3; stopd
+	check "the alert is shown" grep -q 'Azor: ' "$H/bin/notified"
+	check "the same alert is not repeated" test "$(wc -l <"$H/bin/notified")" = 1
+	az notify test >/dev/null
+	check "a test can be sent" grep -q 'Azor: test' "$H/bin/notified"
+	az notify off >/dev/null
+	check "off is written" grep -qx 'notify = off' "$H/cfg/azor/azor.conf"
+}
+
 scenario_suspend() {
 	echo "== suspend: the boot clock jumps, the monotonic clock does not"
 	setup sleep; start; sleep 2
@@ -312,7 +334,7 @@ scenario_json() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering suspend snapshot snapshot_config longterm space journal skill compare_raw json)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify suspend snapshot snapshot_config longterm space journal skill compare_raw json)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

@@ -28,6 +28,7 @@ type Config struct {
 	WatchProcs, WatchFiles, WatchUnits, IgnoreTimers []string
 	GPU                                              string // auto, off or a PCI slot
 	Alerts                                           map[string]float64
+	Notify                                           bool // desktop notifications for alerts
 }
 
 func defaults() Config {
@@ -163,6 +164,16 @@ func (c *Config) set(k, v string) bool {
 		}
 		c.SnapKeep = n
 		return true
+	case "notify":
+		switch v {
+		case "alerts":
+			c.Notify = true
+		case "off":
+			c.Notify = false
+		default:
+			return false
+		}
+		return true
 	case "modules":
 		return c.setModules(v)
 	case "top":
@@ -266,6 +277,11 @@ func cmdConfig(w io.Writer) error {
 	}
 	fmt.Fprintf(w, "modules = %s\nsample = %s\ninterval = %s\nprocess_interval = %s\nretention = %d\nmax_disk = %d MB\nsnapshot.cooldown = %s\nsnapshot.followup = %s\nsnapshot.top = %d\nsnapshot.retention = %d\ntop = %d\ngpu = %s\nwatch.processes = %s\nwatch.files = %s\nwatch.units = %s\nignore.timers = %s\n",
 		strings.Join(mods, ", "), c.Sample, c.Interval, c.ProcInterval, c.Retention, c.MaxDisk, c.SnapCooldown, followName(c.SnapFollowUp), c.SnapTop, c.SnapKeep, c.TopN, c.GPU, strings.Join(c.WatchProcs, ", "), strings.Join(c.WatchFiles, ", "), strings.Join(c.WatchUnits, ", "), strings.Join(c.IgnoreTimers, ", "))
+	notify := "off"
+	if c.Notify {
+		notify = "alerts"
+	}
+	fmt.Fprintf(w, "notify = %s\n", notify)
 	var ks []string
 	for k := range c.Alerts {
 		ks = append(ks, k)
