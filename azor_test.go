@@ -2079,3 +2079,90 @@ func TestLinkFlap(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+// fakeLogind makes a fake /run with the given session names and a fake
+// loginctl that lists json.
+func fakeLogind(t *testing.T, names []string, json string) string {
+	t.Helper()
+	run := t.TempDir()
+	dir := filepath.Join(run, "systemd", "sessions")
+	os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		os.WriteFile(filepath.Join(dir, n), nil, 0o644)
+	}
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "list.json"), []byte(json), 0o644)
+	os.WriteFile(filepath.Join(bin, "loginctl"), []byte("#!/bin/sh\ncat \"$(dirname \"$0\")/list.json\"\n"), 0o755)
+	t.Setenv("AZOR_TEST_RUN", run)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	return run
+}
+
+func TestLogoutIsSeenWhileTheUserServicesGoOn(t *testing.T) {
+	uid := os.Getuid()
+	list := func(ids ...string) string {
+		out := fmt.Sprintf(`[{"session":"1","uid":%d,"class":"manager"},{"session":"c9","uid":%d,"class":"greeter"}`, uid, uid+1)
+		for _, id := range ids {
+			out += fmt.Sprintf(`,{"session":%q,"uid":%d,"user":"someone","class":"user","tty":"tty1"}`, id, uid)
+		}
+		return out + "]"
+	}
+	run := fakeLogind(t, []string{"1", "3", "3.ref"}, list("3"))
+	l := newLogins()
+	if e, b := l.check(); e != nil || b != nil {
+		t.Fatalf("the first read only takes what is there: %v %v", e, b)
+	}
+	if e, b := l.check(); e != nil || b != nil {
+		t.Fatalf("nothing changed: %v %v", e, b)
+	}
+	// a logout and a new login between two samples
+	dir := filepath.Join(run, "systemd", "sessions")
+	os.Remove(filepath.Join(dir, "3"))
+	os.WriteFile(filepath.Join(dir, "5"), nil, 0o644)
+	bin := strings.SplitN(os.Getenv("PATH"), ":", 2)[0]
+	os.WriteFile(filepath.Join(bin, "list.json"), []byte(list("5")), 0o644)
+	e, b := l.check()
+	if fmt.Sprint(e, b) != "[3] [5]" {
+		t.Fatalf("ended %v, began %v", e, b)
+	}
+	line := eventLine(Record{T: time.Now().Unix(), Type: "event", Kind: "login", Key: "3", New: "ended"})
+	if !strings.Contains(line, "session 3 ended (logout)") || strings.Contains(line, "someone") {
+		t.Fatal(line)
+	}
+	if !longEvents["login"] {
+		t.Fatal("logouts must reach the long-term history")
+	}
+}
+
+func TestNoLoginctlMeansNoSessionEvents(t *testing.T) {
+	fakeLogind(t, []string{"2"}, "not json")
+	l := newLogins()
+	l.check()
+	if !l.off {
+		t.Fatal("without loginctl's JSON the check should switch itself off")
+	}
+	if e, b := l.check(); e != nil || b != nil {
+		t.Fatal(e, b)
+	}
+}
+
+func TestProblemsLeaveOutFailuresAtALogoutWithLingering(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	os.MkdirAll(dataDir(), 0o700)
+	at := time.Now().Add(-time.Hour).Unix()
+	appendRecord(dataDir(), Record{T: at - 2, Type: "event", Kind: "login", Key: "3", New: "ended"}) // Azor went on
+	for _, u := range []string{"a.service", "b.service", "c.service"} {
+		appendRecord(dataDir(), Record{T: at, Type: "event", Kind: "unit", Key: u, New: "failed"})
+	}
+	var w strings.Builder
+	if err := cmdProblems(&w, []string{"1d"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := w.String(); strings.Contains(out, "a.service") || !strings.Contains(out, "(3 service failures") {
+		t.Fatal(out)
+	}
+}

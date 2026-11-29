@@ -349,8 +349,24 @@ func runDaemon() error {
 	desktopAt := now
 	var hl *health
 	var dt *desktop
+	var lg *logins
 	if cfg.on("desktop") {
 		dt = newDesktop()
+		lg = newLogins()
+	}
+	// sessions runs every sample: a directory listing, loginctl only when it
+	// changed, so that a logout is seen within seconds.
+	sessions := func(t time.Time) {
+		if lg == nil {
+			return
+		}
+		ended, began := lg.check()
+		for _, s := range ended {
+			store(Record{T: t.Unix(), Type: "event", Kind: "login", Key: s, New: "ended"})
+		}
+		for _, s := range began {
+			store(Record{T: t.Unix(), Type: "event", Kind: "login", Key: s, New: "started"})
+		}
 	}
 	if cfg.on("health") {
 		hl = newHealth("")
@@ -513,6 +529,7 @@ func runDaemon() error {
 	}
 	slow(now)
 	devices(now)
+	sessions(now)
 	store(Record{T: now.Unix(), Type: "facts", Facts: st.Facts})
 	tk := time.NewTicker(cfg.Sample)
 	defer tk.Stop()
@@ -539,6 +556,7 @@ func runDaemon() error {
 			store(Record{T: now.Unix(), Type: "event", Kind: "suspend", Secs: int64(slept.Round(time.Second).Seconds())})
 		}
 		devices(now)
+		sessions(now)
 		if d := now.Sub(lastTick.Round(0)); d > gapAfter || slept > 0 {
 			if slept == 0 || d-slept > gapAfter { // a pause the suspend does not explain
 				store(Record{T: now.Unix(), Type: "event", Kind: "gap", Key: "paused", Secs: int64((d - slept).Seconds())})

@@ -21,6 +21,7 @@ check() { # check "name" command...: passes when the command succeeds
 setup() {
 	H="$ROOT/$1"
 	mkdir -p "$H/state/azor" "$H/run" "$H/cfg/azor" "$H/proc/sys/kernel/random" "$H/bin"
+	mkdir -p "$H/sysrun/systemd/sessions"
 	echo "11111111-1111-1111-1111-111111111111" >"$H/proc/sys/kernel/random/boot_id"
 	echo "1000.00 2000.00" >"$H/proc/uptime"
 	printf 'sample = 1s\ninterval = 5s\nprocess_interval = 10s\nmodules = %s\n%s\n' "${MODULES:-cpu, memory, pressure, snapshots}" "${EXTRA:-}" >"$H/cfg/azor/azor.conf"
@@ -31,8 +32,23 @@ setup() {
 exit 1
 S
 	chmod +x "$H/bin/systemctl"
+	cat >"$H/bin/loginctl" <<'S'
+#!/bin/sh
+cat "$(dirname "$0")/sessions.json" 2>/dev/null || echo '[]'
+S
+	chmod +x "$H/bin/loginctl"
 }
-vars() { ENV=(env HOME="$H" XDG_STATE_HOME="$H/state" XDG_RUNTIME_DIR="$H/run" XDG_CONFIG_HOME="$H/cfg" AZOR_TEST_PROC="$H/proc" PATH="$H/bin:$PATH"); }
+# login SESSION...: logind now has these sessions of this user
+login() {
+	rm -f "$H/sysrun/systemd/sessions/"*
+	local list="" s
+	for s in "$@"; do
+		: >"$H/sysrun/systemd/sessions/$s"
+		list="$list${list:+,}{\"session\":\"$s\",\"uid\":$(id -u),\"class\":\"user\"}"
+	done
+	echo "[$list]" >"$H/bin/sessions.json"
+}
+vars() { ENV=(env HOME="$H" XDG_STATE_HOME="$H/state" XDG_RUNTIME_DIR="$H/run" XDG_CONFIG_HOME="$H/cfg" AZOR_TEST_PROC="$H/proc" AZOR_TEST_RUN="$H/sysrun" PATH="$H/bin:$PATH"); }
 az() { vars; "${ENV[@]}" "$ROOT/azor" "$@"; }
 # The daemon is started directly, not through a function: in the background a
 # function runs in a subshell, and $! would be that subshell, not the daemon.
@@ -99,6 +115,17 @@ scenario_logout() {
 	echo stopping >"$H/bin/user-state"; stopd; rm -f "$H/bin/user-state"
 	check "a logout is recorded" has "daemon stopped: the user's session ended"
 	check "it is not a shutdown" test "$(count 'system shutting down')" = 0
+}
+
+scenario_logout_lingering() {
+	echo "== a logout while Azor goes on (lingering) is recorded from logind"
+	MODULES="cpu, desktop" setup linger; login 2; start; sleep 2
+	login 4 # logged out of 2 and back in as 4, between two samples
+	waitfor "logout event" has 'session 2 ended \(logout\)'
+	check "the logout is recorded" has 'session 2 ended \(logout\)'
+	check "the new login is recorded" has 'session 4 started'
+	check "Azor did not stop" test "$(count 'daemon stopped')" = 0
+	stopd
 }
 
 scenario_suspend() {
@@ -285,7 +312,7 @@ scenario_json() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout suspend snapshot snapshot_config longterm space journal skill compare_raw json)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering suspend snapshot snapshot_config longterm space journal skill compare_raw json)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

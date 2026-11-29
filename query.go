@@ -384,6 +384,11 @@ func eventLine(r Record) string {
 			return at + "  stop   daemon stopped: the user's session ended"
 		}
 		return at + "  stop   daemon stopped"
+	case "login":
+		if r.New == "ended" {
+			return fmt.Sprintf("%s  login  session %s ended (logout)", at, r.Key)
+		}
+		return fmt.Sprintf("%s  login  session %s started", at, r.Key)
 	case "usb":
 		if r.New == "" {
 			return fmt.Sprintf("%s  usb    %s disconnected", at, r.Key)

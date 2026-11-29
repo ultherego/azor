@@ -267,7 +267,7 @@ func cmdProblems(w io.Writer, args []string) error {
 			if r.Key == "display server" && r.New == "ended" {
 				logouts = append(logouts, r.T)
 			}
-		case r.Kind == "shutdown" || r.Kind == "stop" && r.New == "logout":
+		case r.Kind == "shutdown" || r.Kind == "stop" && r.New == "logout" || r.Kind == "login" && r.New == "ended":
 			// only a recorded end: a stop of Azor alone, even a long one, is not
 			// a logout, and the services around it may really have failed
 			logouts = append(logouts, r.T)
