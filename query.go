@@ -391,6 +391,9 @@ func eventLine(r Record) string {
 		if r.Old == "" {
 			return fmt.Sprintf("%s  usb    %s connected", at, r.Key)
 		}
+		if r.Old == r.New {
+			return fmt.Sprintf("%s  usb    %s reconnected", at, r.Key)
+		}
 		return fmt.Sprintf("%s  usb    %s: %s -> %s devices", at, r.Key, r.Old, r.New)
 	case "link":
 		return fmt.Sprintf("%s  link   %s: %s -> %s", at, r.Key, orNone(r.Old), orNone(r.New))
@@ -1225,6 +1228,9 @@ func briefEvent(r Record, now time.Time) string {
 	case "usb":
 		if r.New == "" {
 			return at + " USB " + cut(r.Key) + " disconnected"
+		}
+		if r.Old != "" && r.Old == r.New {
+			return at + " USB " + cut(r.Key) + " reconnected"
 		}
 		return at + " USB " + cut(r.Key) + " connected"
 	case "link":

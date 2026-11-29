@@ -2012,3 +2012,37 @@ func TestDropTailKeepsFileOnReadError(t *testing.T) {
 		t.Fatal(cut, err)
 	}
 }
+
+func TestUSBReconnect(t *testing.T) {
+	root := t.TempDir()
+	dev := func(dir, product, devnum string) {
+		d := filepath.Join(root, "sys/bus/usb/devices", dir)
+		os.MkdirAll(d, 0o755)
+		for f, v := range map[string]string{"idVendor": "1234", "idProduct": "abcd", "manufacturer": "Example",
+			"product": product, "busnum": "1", "devnum": devnum, "bDeviceClass": "e0"} {
+			os.WriteFile(filepath.Join(d, f), []byte(v+"\n"), 0o644)
+		}
+	}
+	dev("1-3", "Radio", "3")
+	c1, i1 := usbDevices(root)
+	if c1["Example Radio"] != "1" || i1["Example Radio"] != "1-3" {
+		t.Fatal(c1, i1)
+	}
+	c2, i2 := usbDevices(root) // nothing happened
+	if r := usbReconnects(c1, i1, c2, i2); len(r) != 0 {
+		t.Fatal("no change expected", r)
+	}
+	dev("1-3", "Radio", "6") // gone and back between two reads: same count, new number
+	c3, i3 := usbDevices(root)
+	if r := usbReconnects(c2, i2, c3, i3); len(r) != 1 || r[0] != "Example Radio" {
+		t.Fatal("reconnect expected", r)
+	}
+	dev("1-4", "Radio", "7") // a second device of the same name is a count change, not a reconnect
+	c4, i4 := usbDevices(root)
+	if r := usbReconnects(c3, i3, c4, i4); len(r) != 0 || c4["Example Radio"] != "2" {
+		t.Fatal(r, c4)
+	}
+	if s := eventLine(Record{Kind: "usb", Key: "Example Radio", Old: "1", New: "1"}); !strings.Contains(s, "reconnected") {
+		t.Fatal(s)
+	}
+}

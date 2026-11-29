@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -13,8 +14,13 @@ import (
 // USB devices and network links. Names come from the device descriptors;
 // serial numbers and addresses are not read.
 
-func usbDevices(root string) map[string]string {
+// usbDevices returns the number of devices per name and, per name, the kernel's
+// bus/device numbers. The kernel gives a device a new number each time it is
+// enumerated, so a changed number with the same count is a reconnect, even one
+// shorter than the interval between two reads.
+func usbDevices(root string) (counts, ids map[string]string) {
 	n := map[string]int{}
+	nums := map[string][]string{}
 	m, _ := filepath.Glob(root + "/sys/bus/usb/devices/*/idVendor")
 	for _, f := range m {
 		d := filepath.Dir(f)
@@ -25,12 +31,29 @@ func usbDevices(root string) map[string]string {
 		if name == "" {
 			name = readStr(d+"/idVendor") + ":" + readStr(d+"/idProduct")
 		}
-		n[cleanTo(name, 60)]++
+		name = cleanTo(name, 60)
+		n[name]++
+		nums[name] = append(nums[name], readStr(d+"/busnum")+"-"+readStr(d+"/devnum"))
 	}
-	out := map[string]string{}
+	counts, ids = map[string]string{}, map[string]string{}
 	for k, v := range n {
-		out[k] = fmt.Sprint(v)
+		counts[k] = fmt.Sprint(v)
+		sort.Strings(nums[k])
+		ids[k] = strings.Join(nums[k], ",")
 	}
+	return counts, ids
+}
+
+// usbReconnects lists the names whose count stayed the same while their device
+// numbers changed between two reads.
+func usbReconnects(oldCounts, oldIDs, counts, ids map[string]string) []string {
+	var out []string
+	for k, v := range ids {
+		if o, ok := oldIDs[k]; ok && o != v && oldCounts[k] == counts[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

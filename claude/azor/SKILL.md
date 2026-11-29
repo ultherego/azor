@@ -92,7 +92,7 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 - Monitor refresh is the set mode, not the momentary rate; VRR is not known. On X11 the window manager is not seen.
 
 ### Devices
-- `usb` events: a USB device (named by its descriptor) connected or disconnected; hubs are left out. `link` events: a network link went up or down or changed speed.
+- `usb` events: a USB device (named by its descriptor) connected, disconnected, or reconnected (the kernel enumerated it again: caught even when it was gone for less than a read interval; a device that resets repeatedly points to a cable, port, hub or the device itself); hubs are left out. `link` events: a network link went up or down or changed speed.
 
 ### Configuration and packages
 - A `config` or `file` event means size or times changed, not necessarily the content; Azor never opens these files. "(new)" marks a file found later.

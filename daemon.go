@@ -313,6 +313,25 @@ func runDaemon() error {
 			store(e)
 		}
 	}
+	var usbIDs map[string]string // bus/device numbers per USB name, to see reconnects
+	// devices runs every sample: a few small sysfs reads, so that a device or
+	// link that drops for seconds is seen; a reconnect between two reads shows
+	// as a new device number.
+	devices := func(t time.Time) {
+		if !cfg.on("devices") {
+			return
+		}
+		counts, ids := usbDevices("")
+		prev, known := seen["usb"]
+		change("usb", counts, t)
+		if known && usbIDs != nil {
+			for _, k := range usbReconnects(prev, usbIDs, counts, ids) {
+				store(Record{T: t.Unix(), Type: "event", Kind: "usb", Key: short(k), Old: counts[k], New: counts[k]})
+			}
+		}
+		usbIDs = ids
+		change("link", netLinks(""), t)
+	}
 	var timersAt time.Time
 	var unknownSave []string
 	units := map[string]map[string]string{}
@@ -368,10 +387,6 @@ func runDaemon() error {
 					unknownSave = []string{"timer results not saved (" + err.Error() + ")"}
 				}
 			}
-		}
-		if cfg.on("devices") {
-			change("usb", usbDevices(""), t)
-			change("link", netLinks(""), t)
 		}
 		if u, complete := watchedUnits(cfg.WatchUnits); u != nil {
 			if !complete { // a unit that could not be read keeps its last state
@@ -488,6 +503,7 @@ func runDaemon() error {
 		delete(seen, "fact")
 	}
 	slow(now)
+	devices(now)
 	store(Record{T: now.Unix(), Type: "facts", Facts: st.Facts})
 	tk := time.NewTicker(cfg.Sample)
 	defer tk.Stop()
@@ -513,6 +529,7 @@ func runDaemon() error {
 		if slept > 0 { // the boot clock went on while the monotonic one stood still
 			store(Record{T: now.Unix(), Type: "event", Kind: "suspend", Secs: int64(slept.Round(time.Second).Seconds())})
 		}
+		devices(now)
 		if d := now.Sub(lastTick.Round(0)); d > gapAfter || slept > 0 {
 			if slept == 0 || d-slept > gapAfter { // a pause the suspend does not explain
 				store(Record{T: now.Unix(), Type: "event", Kind: "gap", Key: "paused", Secs: int64((d - slept).Seconds())})
