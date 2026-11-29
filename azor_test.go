@@ -2046,3 +2046,36 @@ func TestUSBReconnect(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestLinkFlap(t *testing.T) {
+	root := t.TempDir()
+	link := func(state, changes string) {
+		d := filepath.Join(root, "sys/class/net/eth0")
+		os.MkdirAll(filepath.Join(d, "device"), 0o755)
+		for f, v := range map[string]string{"operstate": state, "speed": "1000", "carrier_changes": changes} {
+			os.WriteFile(filepath.Join(d, f), []byte(v+"\n"), 0o644)
+		}
+	}
+	link("up", "4")
+	s1, c1 := netLinks(root)
+	if s1["eth0"] != "up 1000 Mb/s" || c1["eth0"] != 4 {
+		t.Fatal(s1, c1)
+	}
+	s2, c2 := netLinks(root) // nothing happened
+	if f := linkFlaps(s1, c1, s2, c2); len(f) != 0 {
+		t.Fatal("no flap expected", f)
+	}
+	link("up", "6") // down and up between two reads: same state, two more carrier changes
+	s3, c3 := netLinks(root)
+	if f := linkFlaps(s2, c2, s3, c3); f["eth0"] != 2 {
+		t.Fatal("flap expected", f)
+	}
+	link("down", "7") // a seen change of state is a normal event, not a flap
+	s4, c4 := netLinks(root)
+	if f := linkFlaps(s3, c3, s4, c4); len(f) != 0 {
+		t.Fatal(f)
+	}
+	if s := eventLine(Record{Kind: "link", Key: "eth0", Old: "up 1000 Mb/s", New: "up 1000 Mb/s", Val: 2}); !strings.Contains(s, "dropped and came back") {
+		t.Fatal(s)
+	}
+}

@@ -57,8 +57,11 @@ func usbReconnects(oldCounts, oldIDs, counts, ids map[string]string) []string {
 	return out
 }
 
-func netLinks(root string) map[string]string {
-	out := map[string]string{}
+// netLinks returns the state of each physical link and the kernel's count of
+// carrier changes. The count grows on every up and down, so a link that went
+// down and up between two reads shows as a higher count with the same state.
+func netLinks(root string) (states map[string]string, changes map[string]int64) {
+	states, changes = map[string]string{}, map[string]int64{}
 	m, _ := filepath.Glob(root + "/sys/class/net/*/operstate")
 	for _, f := range m {
 		d := filepath.Dir(f)
@@ -69,7 +72,22 @@ func netLinks(root string) map[string]string {
 		if s, ok := readNum(d + "/speed"); ok && s > 0 && v == "up" {
 			v += fmt.Sprintf(" %.0f Mb/s", s)
 		}
-		out[filepath.Base(d)] = v
+		states[filepath.Base(d)] = v
+		if c, ok := readNum(d + "/carrier_changes"); ok {
+			changes[filepath.Base(d)] = int64(c)
+		}
+	}
+	return states, changes
+}
+
+// linkFlaps lists the links whose state is the same as at the last read while
+// the carrier changed in between, with the number of changes.
+func linkFlaps(oldStates map[string]string, oldChanges map[string]int64, states map[string]string, changes map[string]int64) map[string]int64 {
+	out := map[string]int64{}
+	for k, c := range changes {
+		if o, ok := oldChanges[k]; ok && c > o && oldStates[k] == states[k] {
+			out[k] = c - o
+		}
 	}
 	return out
 }

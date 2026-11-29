@@ -396,6 +396,9 @@ func eventLine(r Record) string {
 		}
 		return fmt.Sprintf("%s  usb    %s: %s -> %s devices", at, r.Key, r.Old, r.New)
 	case "link":
+		if r.Old != "" && r.Old == r.New {
+			return fmt.Sprintf("%s  link   %s: dropped and came back between reads (%.0f carrier changes), now %s", at, r.Key, r.Val, r.New)
+		}
 		return fmt.Sprintf("%s  link   %s: %s -> %s", at, r.Key, orNone(r.Old), orNone(r.New))
 	case "shutdown":
 		return at + "  stop   system shutting down"
@@ -1234,6 +1237,9 @@ func briefEvent(r Record, now time.Time) string {
 		}
 		return at + " USB " + cut(r.Key) + " connected"
 	case "link":
+		if r.Old != "" && r.Old == r.New {
+			return fmt.Sprintf("%s network %s dropped and came back (%.0f changes)", at, cut(r.Key), r.Val)
+		}
 		return fmt.Sprintf("%s network %s %s -> %s", at, cut(r.Key), cut(r.Old), cut(r.New))
 	case "package":
 		return fmt.Sprintf("%s packages %s", at, cut(r.Key))

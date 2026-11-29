@@ -313,7 +313,8 @@ func runDaemon() error {
 			store(e)
 		}
 	}
-	var usbIDs map[string]string // bus/device numbers per USB name, to see reconnects
+	var usbIDs map[string]string     // bus/device numbers per USB name, to see reconnects
+	var linkChanges map[string]int64 // carrier changes per link, to see drops between reads
 	// devices runs every sample: a few small sysfs reads, so that a device or
 	// link that drops for seconds is seen; a reconnect between two reads shows
 	// as a new device number.
@@ -330,7 +331,15 @@ func runDaemon() error {
 			}
 		}
 		usbIDs = ids
-		change("link", netLinks(""), t)
+		states, carrier := netLinks("")
+		prevLinks, knownLinks := seen["link"]
+		change("link", states, t)
+		if knownLinks && linkChanges != nil {
+			for k, n := range linkFlaps(prevLinks, linkChanges, states, carrier) {
+				store(Record{T: t.Unix(), Type: "event", Kind: "link", Key: short(k), Old: states[k], New: states[k], Val: float64(n)})
+			}
+		}
+		linkChanges = carrier
 	}
 	var timersAt time.Time
 	var unknownSave []string
