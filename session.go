@@ -25,8 +25,8 @@ type runInfo struct {
 	Shutdown bool   `json:"shutdown,omitempty"`
 }
 
-// procRoot can point tests at a fake /proc; only the boot id and the boot
-// clock are read from it.
+// procRoot can point tests at a fake /proc: the boot id, the boot clock, and
+// the owner and parent of the user's programs in other users' logins.
 func procRoot() string {
 	if r := os.Getenv("AZOR_TEST_PROC"); r != "" {
 		return r

@@ -223,6 +223,7 @@ func cmdProblems(w io.Writer, args []string) error {
 	alerts := map[string]*alertStat{}
 	runs, fails, oldFails := map[string]map[float64]bool{}, map[string]int{}, map[string]int{}
 	var logouts []int64
+	sessionStops := 0 // services stopped on request or with their session
 	unitFails := map[string][]int64{}
 	units, counts := map[string]int{}, map[string]int{}
 	var resumes []int64
@@ -257,6 +258,8 @@ func cmdProblems(w io.Writer, args []string) error {
 			} else if r.Val == 0 && strings.HasPrefix(r.New, "failed") {
 				oldFails[r.Key]++ // older records: no run time, successes not kept
 			}
+		case r.Kind == "unit" && (r.New == unitStopped || r.New == unitSession):
+			sessionStops++ // its cause was found when it failed
 		case r.Kind == "unit" && r.New != "":
 			unitFails[r.Key] = append(unitFails[r.Key], r.T)
 		case r.Kind == "suspend":
@@ -267,7 +270,7 @@ func cmdProblems(w io.Writer, args []string) error {
 			if r.Key == "display server" && r.New == "ended" {
 				logouts = append(logouts, r.T)
 			}
-		case r.Kind == "shutdown" || r.Kind == "stop" && r.New == "logout" || r.Kind == "login" && r.New == "ended":
+		case r.Kind == "shutdown" || r.Kind == "stop" && r.New == "logout" || r.Kind == "login" && r.New == "ended" || r.Kind == "seat" && r.Old == "you":
 			// only a recorded end: a stop of Azor alone, even a long one, is not
 			// a logout, and the services around it may really have failed
 			logouts = append(logouts, r.T)
@@ -277,7 +280,7 @@ func cmdProblems(w io.Writer, args []string) error {
 	}); err != nil {
 		return err
 	}
-	atLogout := 0
+	atLogout := sessionStops
 	together := map[int64][]string{}          // failures at the same minute without a recorded session end
 	for _, k := range sortedKeys(unitFails) { // the desktop's services stop with its session
 		for _, t := range unitFails[k] {

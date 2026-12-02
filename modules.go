@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -298,4 +299,47 @@ func diff(old, cur map[string]string) (keys []string) {
 	}
 	sort.Strings(keys)
 	return
+}
+
+// Why a service is in the failed state. systemd marks a service failed also
+// when it was stopped on request (a logout stops the desktop's services) and
+// its program then exited with an error code; and the desktop's programs
+// exit by themselves when the display they were drawing on goes away.
+const (
+	unitFailed  = "failed"           // neither: a real failure
+	unitStopped = "stopped"          // a stop was asked for, then it exited with an error
+	unitSession = "with its session" // exited by itself just after its session ended
+)
+
+// stopAsked tells whether the journal of a service shows a stop job since
+// the given time; ok is false when the journal could not be read.
+func stopAsked(scope, unit string, since int64) (asked, ok bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, "journalctl", "--"+scope, "-q", "--no-pager", "-u", unit,
+		"--since", "@"+strconv.FormatInt(since, 10), "-o", "json", "--output-fields=JOB_TYPE").Output()
+	if err != nil {
+		return false, false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		var e struct {
+			Job string `json:"JOB_TYPE"`
+		}
+		if json.Unmarshal([]byte(l), &e) == nil && e.Job == "stop" {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// failCause sorts a service that has just failed: a stop asked for wins;
+// otherwise an end of its session within 3 minutes before.
+func failCause(asked, ok bool, at, sessionEnd int64) string {
+	switch {
+	case ok && asked:
+		return unitStopped
+	case sessionEnd > 0 && at-sessionEnd >= -30 && at-sessionEnd <= 180:
+		return unitSession
+	}
+	return unitFailed
 }

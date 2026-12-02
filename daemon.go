@@ -356,17 +356,29 @@ func runDaemon() error {
 		lg = newLogins()
 	}
 	// sessions runs every sample: a directory listing, loginctl only when it
-	// changed, so that a logout is seen within seconds.
+	// changed, so that a logout is seen within seconds; the seat file, and
+	// other users' cgroups only while someone else is logged in.
+	// sessionEnd is the last time the user's desktop or a login of theirs
+	// ended, or the screen went to someone else: services failing just after
+	// it most likely went with it.
+	var sessionEnd int64
 	sessions := func(t time.Time) {
 		if lg == nil {
 			return
 		}
 		ended, began := lg.check()
 		for _, s := range ended {
+			sessionEnd = t.Unix()
 			store(Record{T: t.Unix(), Type: "event", Kind: "login", Key: s, New: "ended"})
 		}
 		for _, s := range began {
 			store(Record{T: t.Unix(), Type: "event", Kind: "login", Key: s, New: "started"})
+		}
+		for _, e := range lg.others(t.Unix()) { // the screen and shells from other logins
+			if e.Kind == "seat" && e.Old == "you" {
+				sessionEnd = t.Unix()
+			}
+			store(e)
 		}
 	}
 	if cfg.on("health") {
@@ -477,6 +489,9 @@ func runDaemon() error {
 		}
 		if dt != nil {
 			for _, e := range dt.changes(t.Unix()) {
+				if e.Kind == "desktop" && e.Key == "display server" && e.New == "ended" {
+					sessionEnd = t.Unix()
+				}
 				store(e)
 			}
 			st.Desktop = dt.scan(t.Sub(desktopAt).Seconds())
@@ -488,7 +503,24 @@ func runDaemon() error {
 		if cfg.on("services") {
 			var f map[string]string
 			f, unknownUnits = mergeFailed(units, failedUnits())
-			st.Failed = sortedKeys(f)
+			if prev, known := seen["unit"]; known {
+				for _, scope := range []string{"system", "user"} {
+					for u := range units[scope] {
+						if why, ok := prev[u]; ok {
+							f[u] = why // the cause found when it failed stays
+						} else {
+							asked, ok := stopAsked(scope, u, t.Unix()-240)
+							f[u] = failCause(asked, ok, t.Unix(), sessionEnd)
+						}
+					}
+				}
+			}
+			st.Failed = nil // only real failures: the others are explained in the events
+			for _, u := range sortedKeys(f) {
+				if f[u] == unitFailed {
+					st.Failed = append(st.Failed, u)
+				}
+			}
 			change("unit", f, t)
 		}
 		st.Unknown = append(append(append(append([]string{}, unknownUnits...), unknownTimers...), unknownWatched...), unknownSave...)

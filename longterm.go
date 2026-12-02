@@ -28,7 +28,7 @@ const (
 // longEvents are the events kept beyond the retention.
 var longEvents = map[string]bool{"boot": true, "unexpected_boot": true, "interrupted": true, "suspend": true, "gap": true,
 	"lost": true, "shutdown": true, "stop": true, "start": true, "package": true, "alert": true, "clear": true, "timer": true, "unit": true,
-	"desktop": true, "login": true, "health": true, "fact": true, "space": true}
+	"desktop": true, "login": true, "seat": true, "su": true, "health": true, "fact": true, "space": true}
 
 // span sums samples over one hour or one day.
 type span struct {

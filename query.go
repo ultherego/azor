@@ -348,7 +348,20 @@ func eventLine(r Record) string {
 		if r.New == "" {
 			return fmt.Sprintf("%s  ok     %s recovered", at, r.Key)
 		}
+		switch r.New {
+		case unitStopped:
+			return fmt.Sprintf("%s  stop   %s stopped on request, then exited with an error code (not a crash)", at, r.Key)
+		case unitSession:
+			return fmt.Sprintf("%s  stop   %s exited when its session ended (not a crash)", at, r.Key)
+		}
 		return fmt.Sprintf("%s  FAILED %s", at, r.Key)
+	case "seat":
+		return fmt.Sprintf("%s  seat   screen: %s -> %s", at, r.Old, r.New)
+	case "su":
+		if r.New == "ended" {
+			return fmt.Sprintf("%s  login  shell as you from another user's login ended (process %s)", at, r.Key)
+		}
+		return fmt.Sprintf("%s  login  shell as you opened from another user's login, by su or sudo (process %s)", at, r.Key)
 	case "file":
 		return fmt.Sprintf("%s  file   %s changed", at, r.Key)
 	case "timer":
@@ -1230,7 +1243,25 @@ func briefEvent(r Record, now time.Time) string {
 		if r.New == "" {
 			return at + " " + cut(r.Key) + " recovered"
 		}
+		switch r.New {
+		case unitStopped:
+			return at + " " + cut(r.Key) + " stopped on request (not a crash)"
+		case unitSession:
+			return at + " " + cut(r.Key) + " ended with its session (not a crash)"
+		}
 		return at + " " + cut(r.Key) + " FAILED"
+	case "seat":
+		if r.Old == r.New { // several changes grouped: it went away and came back
+			return fmt.Sprintf("%s screen left %s and came back", at, cut(r.New))
+		}
+		return fmt.Sprintf("%s screen %s -> %s", at, cut(r.Old), cut(r.New))
+	case "login":
+		return fmt.Sprintf("%s login session %s %s", at, cut(r.Key), cut(r.New))
+	case "su":
+		if r.New == "ended" {
+			return at + " shell from another user's login ended"
+		}
+		return at + " shell opened as you from another user's login (su/sudo)"
 	case "desktop":
 		return fmt.Sprintf("%s %s %s", at, cut(r.Key), cut(r.New))
 	case "usb":

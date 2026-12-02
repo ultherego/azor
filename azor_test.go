@@ -2222,3 +2222,107 @@ func TestNotifyOnReplacesTheSampleExample(t *testing.T) {
 		t.Fatalf("%q", b)
 	}
 }
+
+func TestScreenOwnerAndShellsFromOtherLogins(t *testing.T) {
+	uid := os.Getuid()
+	run := t.TempDir()
+	if seatState(run, uid) != "" {
+		t.Fatal("no seat file means no seat")
+	}
+	os.MkdirAll(filepath.Join(run, "systemd", "seats"), 0o755)
+	os.MkdirAll(filepath.Join(run, "systemd", "sessions"), 0o755)
+	seat := func(active, class string, owner int) {
+		os.WriteFile(filepath.Join(run, "systemd", "seats", "seat0"), []byte("# private\nACTIVE="+active+"\n"), 0o644)
+		os.WriteFile(filepath.Join(run, "systemd", "sessions", active), []byte(fmt.Sprintf("UID=%d\nUSER=someone\nCLASS=%s\n", owner, class)), 0o644)
+	}
+	for _, c := range []struct {
+		class string
+		owner int
+		want  string
+	}{{"user", uid, "you"}, {"user", uid + 1, "another user"}, {"greeter", uid + 2, "login screen"}} {
+		seat("7", c.class, c.owner)
+		if got := seatState(run, uid); got != c.want {
+			t.Fatalf("%s %d: %q", c.class, c.owner, got)
+		}
+	}
+	os.WriteFile(filepath.Join(run, "systemd", "seats", "seat0"), []byte("ACTIVE=../x\n"), 0o644)
+	if got := seatState(run, uid); got != "nobody" {
+		t.Fatal("a strange session name is not followed:", got)
+	}
+
+	// A fake /proc: a process directory there belongs to the test's user,
+	// a missing one stands for another user's program.
+	cg, proc := t.TempDir(), t.TempDir()
+	other := filepath.Join(cg, "user.slice", fmt.Sprintf("user-%d.slice", uid+1), "session-4.scope")
+	own := filepath.Join(cg, "user.slice", fmt.Sprintf("user-%d.slice", uid), "app.scope")
+	os.MkdirAll(other, 0o755)
+	os.MkdirAll(own, 0o755)
+	os.WriteFile(filepath.Join(other, "cgroup.procs"), []byte("100\n101\n102\n"), 0o644)
+	os.WriteFile(filepath.Join(own, "cgroup.procs"), []byte("200\n"), 0o644)
+	proc1 := func(pid, ppid string) {
+		os.MkdirAll(filepath.Join(proc, pid), 0o755)
+		os.WriteFile(filepath.Join(proc, pid, "stat"), []byte(pid+" (a (b) c) S "+ppid+" 1 1"), 0o644)
+	}
+	proc1("101", "100") // su's shell: its parent su is not the user's
+	proc1("102", "101") // a program in that shell
+	proc1("200", "1")   // the user's own login
+	if got := fmt.Sprint(foreignShells(cg, proc, uid)); got != "map[101:true]" {
+		t.Fatal(got)
+	}
+
+	t.Setenv("AZOR_TEST_RUN", run)
+	t.Setenv("AZOR_TEST_CGROUP", cg)
+	t.Setenv("AZOR_TEST_PROC", proc)
+	seat("7", "user", uid)
+	l := newLogins()
+	if es := l.others(10); len(es) != 0 {
+		t.Fatal("the first read only takes what is there:", es)
+	}
+	seat("8", "user", uid+1)
+	os.RemoveAll(filepath.Join(proc, "101")) // the shell closed with its programs
+	os.RemoveAll(filepath.Join(proc, "102"))
+	es := l.others(20)
+	if len(es) != 2 || es[0].Kind != "seat" || es[0].Old != "you" || es[0].New != "another user" || es[1].Kind != "su" || es[1].New != "ended" {
+		t.Fatal(es)
+	}
+	for _, e := range es {
+		if line := eventLine(e); strings.Contains(line, "someone") || !longEvents[e.Kind] {
+			t.Fatal(line)
+		}
+	}
+}
+
+func TestServiceStoppedAtLogoutIsNotAFailure(t *testing.T) {
+	for _, c := range []struct {
+		asked, ok bool
+		at, end   int64
+		want      string
+	}{
+		{true, true, 1000, 0, unitStopped},     // a stop was asked for
+		{false, true, 1000, 950, unitSession},  // exited when the display went away
+		{false, false, 1000, 990, unitSession}, // journal unreadable, session end close
+		{false, true, 1000, 700, unitFailed},   // the session ended long before
+		{false, true, 1000, 0, unitFailed},
+		{true, false, 1000, 0, unitFailed}, // an unread journal proves nothing
+	} {
+		if got := failCause(c.asked, c.ok, c.at, c.end); got != c.want {
+			t.Fatalf("%+v: %s", c, got)
+		}
+	}
+	now := time.Now()
+	if l := briefEvent(Record{T: now.Unix(), Kind: "seat", Key: "screen", Old: "you", New: "you"}, now); !strings.Contains(l, "screen left you and came back") {
+		t.Fatal(l)
+	}
+	if l := briefEvent(Record{T: now.Unix(), Kind: "login", Key: "5", New: "started"}, now); !strings.Contains(l, "login session 5 started") {
+		t.Fatal(l)
+	}
+	for _, why := range []string{unitStopped, unitSession} {
+		r := Record{T: time.Now().Unix(), Type: "event", Kind: "unit", Key: "panel.service", New: why}
+		if l := eventLine(r); strings.Contains(l, "FAILED") || !strings.Contains(l, "not a crash") {
+			t.Fatal(l)
+		}
+		if l := briefEvent(r, time.Now()); strings.Contains(l, "FAILED") {
+			t.Fatal(l)
+		}
+	}
+}
