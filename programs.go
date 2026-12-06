@@ -271,6 +271,29 @@ func (g *programs) see(id string, pid int, now int64) (procInfo, uint64, bool) {
 	return procInfo{pid: pid, name: name, start: st, cpu: cpu, mb: rss * pageMB}, ticks, true
 }
 
+// startMinutes copies the minutes processes of each name started in, to be
+// saved with the session.
+func (g *programs) startMinutes() map[string][]int64 {
+	out := make(map[string][]int64, len(g.minutes))
+	for name, ms := range g.minutes {
+		out[name] = append([]int64(nil), ms...)
+	}
+	return out
+}
+
+// restoreMinutes takes back the minutes an earlier run of Azor in this boot
+// saved, those still within the look back for routine names.
+func (g *programs) restoreMinutes(saved map[string][]int64, now int64) {
+	oldest := (now-g.window)/60 - ctxLookback
+	for name, ms := range saved {
+		for _, m := range ms {
+			if m >= oldest && m <= now/60 { // not past now, if the clock went back meanwhile
+				g.startedIn(name, m)
+			}
+		}
+	}
+}
+
 func (g *programs) startedIn(name string, minute int64) {
 	ms := g.minutes[name]
 	for _, m := range ms {

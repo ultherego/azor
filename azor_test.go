@@ -2813,6 +2813,32 @@ func TestProgramContext(t *testing.T) {
 	if got := ctx(3760); got != "ctx    20 s before: only routine: poll" {
 		t.Fatal(got)
 	}
+	// A restart of Azor in this boot keeps the routine names, saved with the
+	// session; a fresh start has to learn them again.
+	js, _ := json.Marshal(runInfo{Boot: "a", Minutes: g.startMinutes()})
+	var saved runInfo
+	json.Unmarshal(js, &saved)
+	saved.Minutes["future"] = []int64{1000} // the clock went back meanwhile
+	restarted, fresh := newPrograms(r, nil, 3765), newPrograms(r, nil, 3765)
+	restarted.self, fresh.self = 9999, 9999
+	restarted.restoreMinutes(saved.Minutes, 3765)
+	restarted.tick(3765)
+	fresh.tick(3765)
+	proc(75, 1, "poll", (3770-1000)*100, 50)
+	restarted.tick(3771)
+	fresh.tick(3771)
+	for _, c := range []struct {
+		g    *programs
+		want string
+	}{{restarted, "ctx    20 s before: only routine: poll"}, {fresh, "ctx    20 s before: started poll (2)"}} {
+		if l := eventLine(c.g.context(3772)); !strings.HasSuffix(l, c.want) {
+			t.Error("after a restart:", l)
+		}
+	}
+	if _, ok := restarted.minutes["future"]; ok {
+		t.Error("a minute past now restored")
+	}
+	gone(75)
 	// After a suspend the processes that are gone ended at some time during
 	// it, not just before the change: they are not listed as ended.
 	proc(80, 1, "player", (3762-1000)*100, 3000)

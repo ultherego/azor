@@ -292,6 +292,17 @@ func runDaemon() error {
 	if cfg.on("processes") && cfg.on("programs") {
 		progs = newPrograms("", cfg.WatchProcs, reportedUntil(prev, known, cur.Boot, now.Unix(), last, lastAny))
 		progs.setSample(cfg.Sample)
+		if known && prev.Boot == cur.Boot { // a restart of Azor: routine names are known already
+			progs.restoreMinutes(prev.Minutes, now.Unix())
+		}
+	}
+	// saveRun keeps how far this run got, with what the next start in this
+	// boot needs.
+	saveRun := func() {
+		if progs != nil {
+			cur.Minutes = progs.startMinutes()
+		}
+		saveSession(dir, cur)
 	}
 	if cfg.on("processes") {
 		_, _, st.Watch = ps.top(0, cfg.TopN, cfg.WatchProcs)
@@ -619,7 +630,7 @@ func runDaemon() error {
 				why = "logout" // the user's services stop with the session
 			}
 			store(Record{T: cur.Last, Type: "event", Kind: kind, New: why})
-			saveSession(dir, cur)
+			saveRun()
 			return nil
 		case <-tk.C:
 		}
@@ -645,7 +656,7 @@ func runDaemon() error {
 			store(clockEvent(now.Unix(), step))
 			// A start after a crash must not take the old time for a set back.
 			cur.Last = now.Unix()
-			saveSession(dir, cur)
+			saveRun()
 			d += step
 		}
 		devices(now)
@@ -735,7 +746,7 @@ func runDaemon() error {
 			}
 			slow(now)
 			cur.Last = now.Unix() // so that the next start knows how far this run got
-			saveSession(dir, cur)
+			saveRun()
 		}
 		st.T, st.Values = now.Unix(), avg
 		st.clean()

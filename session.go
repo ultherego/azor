@@ -23,6 +23,9 @@ type runInfo struct {
 	Last     int64  `json:"last"`
 	Stopped  bool   `json:"stopped,omitempty"`
 	Shutdown bool   `json:"shutdown,omitempty"`
+	// Minutes keeps, for each process name, the recent minutes one started
+	// in, so that a restart of Azor in the same boot still knows routine names.
+	Minutes map[string][]int64 `json:"minutes,omitempty"`
 }
 
 // procRoot can point tests at a fake /proc: the boot id, the boot clock, and
