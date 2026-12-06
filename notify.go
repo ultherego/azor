@@ -29,6 +29,14 @@ var sendNotify = func(title, body string) error {
 // alertNotifier remembers when each alert was last shown.
 type alertNotifier map[string]int64
 
+// setBack moves the times kept with a clock set back by secs, so that an
+// alert is not held back for that long.
+func (n alertNotifier) setBack(secs int64) {
+	for k := range n {
+		n[k] -= secs
+	}
+}
+
 // alert notifies r unless the same alert was shown within notifyRepeat. It
 // does not wait for notify-send: a missing desktop session must not hold up
 // the measurements.

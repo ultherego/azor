@@ -574,6 +574,14 @@ func outputFacts(outs []output) map[string]string {
 	return m
 }
 
+// setBack moves the times kept with a clock set back by d, so that the next
+// discovery, read and retry keep their intervals.
+func (d *desktop) setBack(back time.Duration) {
+	if d != nil {
+		setBack(back, &d.found, &d.probed, &d.quickFail)
+	}
+}
+
 // quickOutputs reads the display modes every sample, so that a mode change
 // has its time to the second (one short connection to the compositor; well
 // under a millisecond of CPU). After an error it stays quiet for a minute and

@@ -62,6 +62,9 @@ func saveSession(dir string, s runInfo) error {
 // startEvents explains the time before this start. last is the newest
 // stored sample, which may be newer than the saved session.
 func startEvents(prev runInfo, known bool, boot string, now, last int64, gapAfter int64) (out []Record) {
+	if known && prev.Boot == boot && prev.Last-now >= 3 { // the clock went back while Azor was stopped
+		out = append(out, Record{T: now, Type: "event", Kind: "clock", Key: "stopped", Secs: prev.Last - now})
+	}
 	since := max(prev.Last, last)
 	gap := int64(0)
 	if since > 0 && now > since {
@@ -109,24 +112,99 @@ func managerStopping(which string) bool {
 	return strings.TrimSpace(string(b)) == "stopping"
 }
 
-// sleepWatch measures suspends: the boot clock keeps running in suspend, the
-// monotonic clock does not.
+// sleepWatch compares three clocks once a sample: the boot clock counts a
+// suspend, the monotonic clock does not, and the wall clock can be set.
 type sleepWatch struct {
-	boot float64
-	mono time.Time
+	origin time.Time // the zero of the monotonic readings
+	last   clockRead
 }
 
-func newSleepWatch() sleepWatch { return sleepWatch{bootClock(), time.Now()} }
+// clockRead is one look at the clocks: the boot clock (0 when unreadable),
+// read between two looks at the monotonic and the wall clock, which bound
+// when it was read.
+type clockRead struct {
+	boot                  time.Duration
+	monoBefore, monoAfter time.Duration
+	wallBefore, wallAfter time.Duration
+}
 
-// slept returns how long the computer was suspended since the last call.
-func (w *sleepWatch) slept() time.Duration {
-	b, m := bootClock(), time.Now()
-	d := (b - w.boot) - m.Sub(w.mono).Seconds()
-	w.boot, w.mono = b, m
-	if b == 0 || d < 3 { // too short to tell from timer jitter
+func newSleepWatch() sleepWatch {
+	w := sleepWatch{origin: time.Now()}
+	w.last = w.look()
+	return w
+}
+
+func (w *sleepWatch) look() clockRead { return lookClocks(w.origin, time.Now, bootClock) }
+
+// lookClocks reads the boot clock between two looks at the others.
+func lookClocks(origin time.Time, now func() time.Time, boot func() float64) (r clockRead) {
+	t := now()
+	r.monoBefore, r.wallBefore = t.Sub(origin), time.Duration(t.UnixNano())
+	r.boot = time.Duration(boot() * float64(time.Second))
+	t = now()
+	r.monoAfter, r.wallAfter = t.Sub(origin), time.Duration(t.UnixNano())
+	return
+}
+
+// read tells how long the computer was suspended, and how far the wall clock
+// was set back, since the last call.
+func (w *sleepWatch) read() (slept, back time.Duration) {
+	r := w.look()
+	slept, back = clockChanges(w.last, r)
+	w.last = r
+	return
+}
+
+// clockChanges compares two looks at the clocks: how long the computer was
+// suspended between them, and how far the wall clock was set back. Each clock
+// counts from the first look's start to the second's end, so a stall between
+// the reads can only make either smaller, never invent one. Under 3 s is left
+// as timer jitter or a small correction.
+func clockChanges(prev, cur clockRead) (slept, back time.Duration) {
+	if prev.boot <= 0 || cur.boot <= 0 {
+		return 0, 0
+	}
+	boot := cur.boot - prev.boot
+	if slept = boot - (cur.monoAfter - prev.monoBefore); slept < 3*time.Second {
+		slept = 0
+	}
+	if back = boot - (cur.wallAfter - prev.wallBefore); back < 3*time.Second {
+		back = 0
+	}
+	return
+}
+
+// setBack moves times kept by the wall clock back with it, so that what is
+// timed from them keeps its real length. A zero time (never) stays zero.
+func setBack(d time.Duration, ts ...*time.Time) {
+	for _, t := range ts {
+		if !t.IsZero() {
+			*t = t.Add(-d)
+		}
+	}
+}
+
+// setBackSecs does the same for times kept in Unix seconds.
+func setBackSecs(secs int64, ts ...*int64) {
+	for _, t := range ts {
+		if *t != 0 {
+			*t -= secs
+		}
+	}
+}
+
+// reportedUntil tells until when an earlier run reported program starts:
+// what started before it is not news.
+func reportedUntil(prev runInfo, known bool, boot string, now, last, lastAny int64) int64 {
+	switch {
+	case !known: // the first start: what runs already is not news
+		return now
+	case prev.Boot != boot: // a new boot: everything running started after the last run
 		return 0
 	}
-	return time.Duration(d * float64(time.Second))
+	// An earlier run saw what started before this and reported what it
+	// recorded; never past now, if the clock went back while Azor was stopped.
+	return min(max(prev.Last, last, lastAny), now)
 }
 
 func fmtSecs(s int64) string {

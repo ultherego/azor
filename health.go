@@ -419,6 +419,14 @@ func (h *health) uptime() float64 {
 	return v
 }
 
+// setBack moves the time of the last slow checks with a clock set back by d,
+// so that they are not held back for that long.
+func (h *health) setBack(d time.Duration) {
+	if h != nil {
+		setBack(d, &h.slowAt)
+	}
+}
+
 // run evaluates the detected checks and returns events and current problems.
 func (h *health) run(now time.Time) (events []Record, problems []string) {
 	slow := now.Sub(h.slowAt) >= 10*time.Minute

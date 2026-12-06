@@ -32,6 +32,10 @@ func newSnapshots(c Config) *snapshots {
 	return &snapshots{cooldown: c.SnapCooldown, followUp: c.SnapFollowUp}
 }
 
+// setBack moves the times kept with a clock set back by d, so that the
+// cooldown and the follow-up keep their length.
+func (s *snapshots) setBack(d time.Duration) { setBack(d, &s.last, &s.followAt) }
+
 // due tells whether an alert or a pending follow-up asks for a snapshot now.
 func (s *snapshots) due(now time.Time, alerts []string) (reason string, ok bool) {
 	if !s.followAt.IsZero() && !now.Before(s.followAt) {

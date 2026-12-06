@@ -349,6 +349,13 @@ func eventLine(r Record) string {
 		return fmt.Sprintf("%s  clear  %s after %s, peak %.1f %s", at, l, time.Duration(r.Secs)*time.Second, r.Val, u)
 	case "lost":
 		return fmt.Sprintf("%s  LOST   history not written for the previous %s", at, time.Duration(r.Secs)*time.Second)
+	case "clock":
+		d := time.Duration(r.Secs) * time.Second
+		what := fmt.Sprintf("set back by %s", d)
+		if r.Key == "stopped" {
+			what = fmt.Sprintf("set back while Azor was stopped, by at least %s", d)
+		}
+		return fmt.Sprintf("%s  clock  %s: the %s after this mixes records from before the change with new ones", at, what, d)
 	case "gap":
 		why := "cause not recorded: suspended, off or Azor stopped"
 		switch r.Key {
@@ -578,6 +585,18 @@ func (g gapTimes) describe(total, recorded float64) string {
 	return strings.Join(parts, ", ")
 }
 
+// overlapping tells whether samples share times, as after a clock set back:
+// otherwise each one starts where the one before it ended.
+func overlapping(spans [][2]int64) bool {
+	sort.Slice(spans, func(i, j int) bool { return spans[i][1] < spans[j][1] })
+	for i := 1; i < len(spans); i++ {
+		if spans[i][0] < spans[i-1][1]-2 { // more than rounding to the second
+			return true
+		}
+	}
+	return false
+}
+
 // memDef is the current way service RAM is measured (see Record.MemDef).
 const memDef = 3
 
@@ -605,6 +624,7 @@ func cmdRange(w io.Writer, args []string) error {
 	var snaps []Record
 	var covered, older float64
 	var guessed, wider, summaries int
+	var sampleSpans [][2]int64 // the start and end of each sample
 	cpu, mem, watch, fs := map[string]float64{}, map[string]float64{}, map[string][2]float64{}, map[string][2]float64{}
 	timeline := func(r Record, length, scale float64) { // every row the record reaches, with its share
 		for i := range parts {
@@ -629,6 +649,7 @@ func cmdRange(w io.Writer, args []string) error {
 			all.add(r, w)
 			timeline(r, length, scale)
 		case "sample":
+			sampleSpans = append(sampleSpans, [2]int64{r.T - int64(length), r.T})
 			part := overlap(r.T, length, from, to)
 			covered += part
 			groups.add(r, part)
@@ -729,6 +750,9 @@ func cmdRange(w io.Writer, args []string) error {
 		}
 		if wider > 0 {
 			fmt.Fprintf(w, "  note: %d samples reach outside the range; their values are averages over their whole length\n", wider)
+		}
+		if overlapping(sampleSpans) {
+			fmt.Fprintln(w, "  note: samples here overlap in time: the clock was set back (a clock line in azor events, or none if it happened between two boots), so the recorded time can exceed the range and averages mix both")
 		}
 		all.print(w)
 		fmt.Fprintln(w, "Timeline (averages, peak in brackets; ~ = the peak of a longer sample, it may lie outside the row):")
@@ -1173,7 +1197,7 @@ func brief(s State, now time.Time, events func(time.Time, func(Record)) error) s
 	}
 	last, count := map[string]Record{}, map[string]int{}
 	if err := events(now, func(r Record) {
-		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" || r.Kind == "context" {
+		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" || r.Kind == "context" || r.Kind == "clock" {
 			return
 		}
 		k := r.Kind + " " + r.Key

@@ -57,6 +57,182 @@ func TestAlertHysteresis(t *testing.T) {
 	}
 }
 
+func TestClockSetBack(t *testing.T) {
+	// look is one look at the clocks, in seconds: the boot clock, and the
+	// monotonic and wall clocks just before it; took is how long the read took.
+	look := func(boot, mono, wall, took float64) clockRead {
+		s := func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) }
+		return clockRead{boot: s(boot), monoBefore: s(mono), monoAfter: s(mono + took), wallBefore: s(wall), wallAfter: s(wall + took)}
+	}
+	prev := look(100, 50, 1e9, 0.001)
+	for _, c := range []struct {
+		name        string
+		prev, cur   clockRead
+		slept, back time.Duration
+	}{
+		{"a sample in time", prev, look(102, 52, 1e9+2, 0.001), 0, 0},
+		{"an hour suspended", prev, look(3702, 52, 1e9+3602, 0), time.Hour, 0},
+		{"an hour back", prev, look(102, 52, 1e9+2-3600, 0), 0, time.Hour},
+		{"ten minutes back in an hour's suspend", prev, look(3702, 52, 1e9+3602-600, 0), time.Hour, 10 * time.Minute},
+		{"an hour forward: a gap as before", prev, look(102, 52, 1e9+3602, 0), 0, 0},
+		{"a small correction", prev, look(102, 52, 1e9+1, 0), 0, 0},
+		// A stall between the looks and the read of the boot clock is never a suspend or a set back.
+		{"a stall in this read", prev, look(105.2, 52, 1e9+2, 3.2), 0, 0},
+		{"a stall in the last read", look(100, 50, 1e9, 3.2), look(105.2, 55.2, 1e9+5.2, 0), 0, 0},
+		{"an unreadable boot clock", look(0, 50, 1e9, 0), look(3702, 52, 1e9+2, 0), 0, 0},
+	} {
+		if slept, back := clockChanges(c.prev, c.cur); slept.Round(time.Millisecond) != c.slept || back.Round(time.Millisecond) != c.back {
+			t.Error(c.name, slept, back)
+		}
+	}
+	var order []string
+	at := time.Unix(1e9, 0)
+	cr := lookClocks(at, func() time.Time {
+		order = append(order, "look")
+		at = at.Add(time.Second)
+		return at
+	}, func() float64 { order = append(order, "boot"); return 7 })
+	if fmt.Sprint(order) != "[look boot look]" || cr.boot != 7*time.Second || cr.monoAfter-cr.monoBefore != time.Second || cr.wallBefore != time.Duration(1e9+1)*time.Second {
+		t.Error("the boot clock is read between the looks:", order, cr)
+	}
+	session, saved, never0 := int64(100000), int64(100010), int64(0)
+	setBackSecs(3600, &session, &saved, &never0)
+	if session != 96400 || saved != 96410 || never0 != 0 {
+		t.Error("set back in seconds:", session, saved, never0)
+	}
+	var never time.Time
+	at = time.Unix(100000, 0)
+	setBack(time.Hour, &never, &at)
+	if !never.IsZero() || at.Unix() != 100000-3600 {
+		t.Error("set back:", never, at)
+	}
+	// Snapshots keep their cooldown and follow-up by the new clock.
+	s := &snapshots{cooldown: 10 * time.Minute, followUp: time.Minute}
+	at = time.Unix(100000, 0)
+	if _, ok := s.due(at, []string{"cpu_temp"}); !ok {
+		t.Fatal("no first snapshot")
+	}
+	s.setBack(time.Hour)
+	at = at.Add(-time.Hour)
+	if _, ok := s.due(at.Add(time.Minute), nil); !ok {
+		t.Error("no follow-up a minute later")
+	}
+	if _, ok := s.due(at.Add(11*time.Minute), []string{"cpu_temp"}); !ok {
+		t.Error("no snapshot after the cooldown")
+	}
+	// An alert that lasted across the change tells how long it really lasted.
+	a := alerts{[]rule{{"cpu_temp", 85, 78, 1}}, map[string]*alert{}}
+	hot, cool := map[string]float64{"cpu_temp": 90}, map[string]float64{"cpu_temp": 70}
+	a.update(10000, hot, hot)
+	a.setBack(3600)
+	var cleared []int64
+	for _, e := range a.update(10060-3600, cool, cool) {
+		if e.Kind == "clear" {
+			cleared = append(cleared, e.Secs)
+		}
+	}
+	if fmt.Sprint(cleared) != "[60]" {
+		t.Error("the alert lasted", cleared)
+	}
+	// A notification is repeated after its interval by the new clock.
+	var shown []string
+	old := sendNotify
+	sendNotify = func(title, body string) error { shown = append(shown, body); return nil }
+	t.Cleanup(func() { sendNotify = old })
+	n := alertNotifier{}
+	n.alert(Record{T: 100000, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 91}, true)
+	n.setBack(3600)
+	n.alert(Record{T: 100000 - 3600 + 11*60, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 92}, true)
+	if len(shown) != 2 {
+		t.Error("notifications:", shown)
+	}
+	// The slow health checks and the desktop's timers keep their intervals.
+	h := &health{slowAt: time.Unix(100000, 0)}
+	h.setBack(time.Hour)
+	dk := &desktop{found: time.Unix(100000, 0), probed: time.Unix(100010, 0), quickFail: time.Unix(100020, 0)}
+	dk.setBack(time.Hour)
+	if h.slowAt.Unix() != 96400 || dk.found.Unix() != 96400 || dk.probed.Unix() != 96410 || dk.quickFail.Unix() != 96420 {
+		t.Error("health", h.slowAt.Unix(), "desktop", dk.found.Unix(), dk.probed.Unix(), dk.quickFail.Unix())
+	}
+	var noHealth *health
+	var noDesktop *desktop
+	noHealth.setBack(time.Hour) // modules turned off
+	noDesktop.setBack(time.Hour)
+	r := Record{T: 100000, Type: "event", Kind: "clock", Secs: 3600}
+	if l := eventLine(r); !strings.Contains(l, "clock  set back by 1h0m0s: the 1h0m0s after this mixes records from before the change with new ones") {
+		t.Error(l)
+	}
+	if l := eventLine(Record{T: 100000, Type: "event", Kind: "clock", Key: "stopped", Secs: 600}); !strings.Contains(l, "clock  set back while Azor was stopped, by at least 10m0s: the 10m0s after this mixes") {
+		t.Error(l)
+	}
+	if b := brief(State{}, time.Unix(100100, 0), func(_ time.Time, fn func(Record)) error { fn(r); return nil }); strings.Contains(b, "clock") {
+		t.Error("in the session line:", b)
+	}
+}
+
+func TestReportedUntil(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		prev  runInfo
+		known bool
+		boot  string
+		want  int64
+	}{
+		{"first start", runInfo{}, false, "a", 1000},
+		{"a new boot", runInfo{Boot: "a", Last: 900}, true, "b", 0},
+		{"the same boot", runInfo{Boot: "a", Last: 900}, true, "a", 950},
+		{"the clock set back while stopped", runInfo{Boot: "a", Last: 4600}, true, "a", 1000},
+	} {
+		if got := reportedUntil(c.prev, c.known, c.boot, 1000, 880, 950); got != c.want {
+			t.Error(c.name, got)
+		}
+	}
+}
+
+func TestRangeNotesClockSetBack(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	os.MkdirAll(dataDir(), 0o700)
+	end := time.Now().Add(-2 * time.Hour).Truncate(time.Minute)
+	sample := func(at int64) {
+		secs := int64(10)
+		if at == end.Unix()-300 {
+			secs = 11 // rounding to the second: it starts a second before the last one ended
+		}
+		appendRecord(dataDir(), Record{T: at, Type: "sample", Secs: secs, Avg: map[string]float64{"cpu": 10}})
+	}
+	for at := end.Unix() - 600; at <= end.Unix(); at += 10 {
+		sample(at)
+	}
+	args := []string{end.Add(-20 * time.Minute).Format("2006-01-02 15:04"), end.Add(time.Minute).Format("2006-01-02 15:04")}
+	var w strings.Builder
+	if err := cmdRange(&w, args); err != nil || strings.Contains(w.String(), "overlap in time") {
+		t.Fatal(err, w.String())
+	}
+	// Later samples filed under an earlier day, as after a change of time
+	// zone, go back in the order read without sharing any time.
+	f, _ := os.OpenFile(dayPath(dataDir(), end.Add(-24*time.Hour)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	for at := end.Unix() + 10; at <= end.Unix()+300; at += 10 {
+		b, _ := json.Marshal(Record{V: schema, T: at, Type: "sample", Secs: 10, Avg: map[string]float64{"cpu": 10}})
+		f.Write(append(b, '\n'))
+	}
+	f.Close()
+	args[0] = end.Add(-25 * time.Hour).Format("2006-01-02 15:04")
+	args[1] = end.Add(10 * time.Minute).Format("2006-01-02 15:04")
+	w.Reset()
+	if err := cmdRange(&w, args); err != nil || strings.Contains(w.String(), "overlap in time") || !strings.Contains(w.String(), "91 samples") {
+		t.Fatal(err, w.String())
+	}
+	appendRecord(dataDir(), Record{T: end.Unix() - 290, Type: "event", Kind: "clock", Secs: 300})
+	for at := end.Unix() - 290; at <= end.Unix(); at += 10 { // the same five minutes again
+		sample(at)
+	}
+	w.Reset()
+	if err := cmdRange(&w, args); err != nil || !strings.Contains(w.String(), "note: samples here overlap in time: the clock was set back (a clock line in azor events, or none if it happened between two boots)") {
+		t.Fatal(err, w.String())
+	}
+}
+
 func TestAggregateKeepsPeaks(t *testing.T) {
 	a := newAgg()
 	for _, v := range []float64{50, 100, 60} {
@@ -1394,6 +1570,10 @@ func TestStartEvents(t *testing.T) {
 		{"killed", runInfo{Boot: "a", Last: 980}, true, "a", 970, "interrupted:20 start:0"},
 		{"after a shutdown", runInfo{Boot: "a", Last: 400, Stopped: true, Shutdown: true}, true, "b", 400, "boot:600 start:0"},
 		{"after a power loss", runInfo{Boot: "a", Last: 400}, true, "b", 450, "unexpected_boot:0 boot:550 start:0"},
+		{"the clock set back while stopped", runInfo{Boot: "a", Last: 1600, Stopped: true}, true, "a", 990, "clock/stopped:600 start:0"},
+		{"killed, then the clock set back", runInfo{Boot: "a", Last: 1600}, true, "a", 990, "clock/stopped:600 interrupted:0 start:0"},
+		{"a step under 3 s", runInfo{Boot: "a", Last: 1002, Stopped: true}, true, "a", 990, "start:0"},
+		{"a later clock in the last boot", runInfo{Boot: "a", Last: 1600, Stopped: true}, true, "b", 990, "boot:0 start:0"},
 	}
 	for _, c := range cases {
 		if got := strings.Join(kinds(startEvents(c.prev, c.known, c.boot, 1000, c.last, 45)), " "); got != c.want {
@@ -1407,16 +1587,26 @@ func TestSleepWatch(t *testing.T) {
 	t.Setenv("AZOR_TEST_PROC", d)
 	os.WriteFile(filepath.Join(d, "uptime"), []byte("100.0 1"), 0o600)
 	w := newSleepWatch()
-	if s := w.slept(); s != 0 {
-		t.Fatal("no time passed", s)
+	if s, back := w.read(); s != 0 || back != 0 {
+		t.Fatal("no time passed", s, back)
 	}
+	// The boot clock went on by 300 s while the others stood: suspended, and
+	// the wall clock left behind by as much.
 	os.WriteFile(filepath.Join(d, "uptime"), []byte("400.0 1"), 0o600)
-	if s := w.slept(); s < 299*time.Second || s > 300*time.Second {
-		t.Fatal(s)
+	if s, back := w.read(); s < 299*time.Second || s > 300*time.Second || back < 299*time.Second || back > 300*time.Second {
+		t.Fatal(s, back)
 	}
 	os.WriteFile(filepath.Join(d, "uptime"), []byte("401.0 1"), 0o600) // jitter, not a suspend
-	if s := w.slept(); s != 0 {
-		t.Fatal(s)
+	if s, back := w.read(); s != 0 || back != 0 {
+		t.Fatal(s, back)
+	}
+	os.Remove(filepath.Join(d, "uptime"))
+	if s, back := w.read(); s != 0 || back != 0 {
+		t.Fatal("unreadable:", s, back)
+	}
+	os.WriteFile(filepath.Join(d, "uptime"), []byte("900.0 1"), 0o600)
+	if s, back := w.read(); s != 0 || back != 0 {
+		t.Fatal("from an unreadable boot clock:", s, back)
 	}
 }
 

@@ -68,6 +68,14 @@ type alerts struct {
 	m     map[string]*alert
 }
 
+// setBack moves the start of the alerts with a clock set back by secs, so
+// that a clear tells how long the alert really lasted.
+func (a alerts) setBack(secs int64) {
+	for _, s := range a.m {
+		s.since -= secs
+	}
+}
+
 // update returns the events caused by one stored sample.
 func (a alerts) update(t int64, avg, max map[string]float64) (out []Record) {
 	for _, r := range a.rules {
@@ -249,6 +257,7 @@ func runDaemon() error {
 		lastSaved = r.T
 	}
 	now := time.Now()
+	sleep := newSleepWatch() // from the same moment as the first interval
 	keep := func(now time.Time, daily bool) {
 		if daily {
 			if err := compact(dir, now, cfg.Retention, cfg.SnapKeep, cfg.Interval.Seconds()); err != nil {
@@ -274,7 +283,6 @@ func runDaemon() error {
 		store(e)
 	}
 	saveSession(dir, cur)
-	sleep := newSleepWatch()
 	snaps := newSnapshots(cfg)
 
 	s, ps, a := newSensors(cfg, ""), &procScan{}, newAgg()
@@ -282,14 +290,7 @@ func runDaemon() error {
 	pac, svc, sys, conf := newPacTail("/var/log/pacman.log"), &svcScan{}, &svcScan{}, newConfigScan()
 	var progs *programs
 	if cfg.on("processes") && cfg.on("programs") {
-		knownUntil := now.Unix() // the first start: what runs already is not news
-		if known {
-			knownUntil = 0 // a new boot: everything running started after the last run
-			if prev.Boot == cur.Boot {
-				knownUntil = max(prev.Last, last, lastAny) // an earlier run saw what started before this, and reported what it recorded
-			}
-		}
-		progs = newPrograms("", cfg.WatchProcs, knownUntil)
+		progs = newPrograms("", cfg.WatchProcs, reportedUntil(prev, known, cur.Boot, now.Unix(), last, lastAny))
 		progs.setSample(cfg.Sample)
 	}
 	if cfg.on("processes") {
@@ -624,9 +625,28 @@ func runDaemon() error {
 		}
 		// Round(0) drops the monotonic clock, which stops during suspend.
 		now = time.Now().Round(0)
-		slept := sleep.slept()
+		slept, back := sleep.read()
 		if slept > 0 { // the boot clock went on while the monotonic one stood still
 			store(Record{T: now.Unix(), Type: "event", Kind: "suspend", Secs: int64(slept.Round(time.Second).Seconds())})
+		}
+		d := now.Sub(lastTick.Round(0)) // by the wall clock
+		if back > 0 {
+			// Every time kept goes back with the clock: each interval keeps its
+			// real length, and measuring goes on without a break.
+			secs := int64(back.Round(time.Second).Seconds())
+			setBack(back, &lastFlush, &lastProc, &spaceAt, &desktopAt)
+			snaps.setBack(back)
+			hl.setBack(back)
+			dt.setBack(back)
+			al.setBack(secs)
+			notified.setBack(secs)
+			setBackSecs(secs, &sessionEnd, &lastSaved, &st.WriteSince)
+			// Stored after the shifts, because storing sets lastSaved.
+			store(Record{T: now.Unix(), Type: "event", Kind: "clock", Secs: secs})
+			// A start after a crash must not take the old time for a set back.
+			cur.Last = now.Unix()
+			saveSession(dir, cur)
+			d += back
 		}
 		devices(now)
 		sessions(now)
@@ -635,7 +655,7 @@ func runDaemon() error {
 				store(e)
 			}
 		}
-		if d := now.Sub(lastTick.Round(0)); d > gapAfter || slept > 0 {
+		if d > gapAfter || slept > 0 {
 			if slept == 0 || d-slept > gapAfter { // a pause the suspend does not explain
 				store(Record{T: now.Unix(), Type: "event", Kind: "gap", Key: "paused", Secs: int64((d - slept).Seconds())})
 			}
