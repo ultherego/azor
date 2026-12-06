@@ -147,20 +147,22 @@ func lookClocks(origin time.Time, now func() time.Time, boot func() float64) (r 
 }
 
 // read tells how long the computer was suspended, and how far the wall clock
-// was set back, since the last call.
-func (w *sleepWatch) read() (slept, back time.Duration) {
+// was set back (negative: forward), since the last call.
+func (w *sleepWatch) read() (slept, step time.Duration) {
 	r := w.look()
-	slept, back = clockChanges(w.last, r)
+	slept, step = clockChanges(w.last, r)
 	w.last = r
 	return
 }
 
 // clockChanges compares two looks at the clocks: how long the computer was
-// suspended between them, and how far the wall clock was set back. Each clock
-// counts from the first look's start to the second's end, so a stall between
-// the reads can only make either smaller, never invent one. Under 3 s is left
-// as timer jitter or a small correction.
-func clockChanges(prev, cur clockRead) (slept, back time.Duration) {
+// suspended between them, and how far the wall clock was set back (step > 0)
+// or forward (step < 0). A suspend and a set back count from the first look's
+// start to the second's end, a set forward from the first look's end to the
+// second's start, so a stall between the reads can only make any of them
+// smaller, never invent one. Under 3 s is left as timer jitter or a small
+// correction.
+func clockChanges(prev, cur clockRead) (slept, step time.Duration) {
 	if prev.boot <= 0 || cur.boot <= 0 {
 		return 0, 0
 	}
@@ -168,14 +170,26 @@ func clockChanges(prev, cur clockRead) (slept, back time.Duration) {
 	if slept = boot - (cur.monoAfter - prev.monoBefore); slept < 3*time.Second {
 		slept = 0
 	}
-	if back = boot - (cur.wallAfter - prev.wallBefore); back < 3*time.Second {
-		back = 0
+	if back := boot - (cur.wallAfter - prev.wallBefore); back >= 3*time.Second {
+		step = back
+	} else if ahead := (cur.wallBefore - prev.wallAfter) - boot; ahead >= 3*time.Second {
+		step = -ahead
 	}
 	return
 }
 
+// clockEvent records a clock set back (step > 0) or forward.
+func clockEvent(t int64, step time.Duration) Record {
+	r := Record{T: t, Type: "event", Kind: "clock", Secs: int64(step.Round(time.Second).Seconds())}
+	if r.Secs < 0 {
+		r.Key, r.Secs = "forward", -r.Secs
+	}
+	return r
+}
+
 // setBack moves times kept by the wall clock back with it, so that what is
-// timed from them keeps its real length. A zero time (never) stays zero.
+// timed from them keeps its real length; a negative d, for a clock set
+// forward, moves them forward. A zero time (never) stays zero.
 func setBack(d time.Duration, ts ...*time.Time) {
 	for _, t := range ts {
 		if !t.IsZero() {

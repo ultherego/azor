@@ -68,22 +68,35 @@ func TestClockSetBack(t *testing.T) {
 	for _, c := range []struct {
 		name        string
 		prev, cur   clockRead
-		slept, back time.Duration
+		slept, step time.Duration
 	}{
 		{"a sample in time", prev, look(102, 52, 1e9+2, 0.001), 0, 0},
 		{"an hour suspended", prev, look(3702, 52, 1e9+3602, 0), time.Hour, 0},
 		{"an hour back", prev, look(102, 52, 1e9+2-3600, 0), 0, time.Hour},
 		{"ten minutes back in an hour's suspend", prev, look(3702, 52, 1e9+3602-600, 0), time.Hour, 10 * time.Minute},
-		{"an hour forward: a gap as before", prev, look(102, 52, 1e9+3602, 0), 0, 0},
-		{"a small correction", prev, look(102, 52, 1e9+1, 0), 0, 0},
-		// A stall between the looks and the read of the boot clock is never a suspend or a set back.
+		{"an hour forward", prev, look(102, 52, 1e9+3602, 0), 0, -time.Hour},
+		{"ten minutes forward in an hour's suspend", prev, look(3702, 52, 1e9+4202, 0), time.Hour, -10 * time.Minute},
+		{"a small correction back", prev, look(102, 52, 1e9+1, 0), 0, 0},
+		{"a small correction forward", prev, look(102, 52, 1e9+3.5, 0), 0, 0},
+		// A stall between the looks and the read of the boot clock is never a
+		// suspend or a step of the clock, either way.
 		{"a stall in this read", prev, look(105.2, 52, 1e9+2, 3.2), 0, 0},
 		{"a stall in the last read", look(100, 50, 1e9, 3.2), look(105.2, 55.2, 1e9+5.2, 0), 0, 0},
+		{"a long stall in this read", prev, look(107, 52, 1e9+2, 5), 0, 0},
+		{"a long stall in the last read", look(100, 50, 1e9, 5), look(107, 57, 1e9+7, 0), 0, 0},
+		{"a stall after the boot clock in this read", prev, look(102, 52, 1e9+2, 5), 0, 0},
+		{"a stall before the boot clock in the last read", look(105, 50, 1e9, 5), look(107, 57, 1e9+7, 0), 0, 0},
 		{"an unreadable boot clock", look(0, 50, 1e9, 0), look(3702, 52, 1e9+2, 0), 0, 0},
 	} {
-		if slept, back := clockChanges(c.prev, c.cur); slept.Round(time.Millisecond) != c.slept || back.Round(time.Millisecond) != c.back {
-			t.Error(c.name, slept, back)
+		if slept, step := clockChanges(c.prev, c.cur); slept.Round(10*time.Millisecond) != c.slept || step.Round(10*time.Millisecond) != c.step {
+			t.Error(c.name, slept, step)
 		}
+	}
+	if e := clockEvent(100, time.Hour); e.Kind != "clock" || e.Key != "" || e.Secs != 3600 || e.T != 100 {
+		t.Error("set back:", e)
+	}
+	if e := clockEvent(100, -10*time.Minute); e.Key != "forward" || e.Secs != 600 {
+		t.Error("set forward:", e)
 	}
 	var order []string
 	at := time.Unix(1e9, 0)
@@ -100,11 +113,18 @@ func TestClockSetBack(t *testing.T) {
 	if session != 96400 || saved != 96410 || never0 != 0 {
 		t.Error("set back in seconds:", session, saved, never0)
 	}
+	setBackSecs(-3600, &session)
+	if session != 100000 {
+		t.Error("set forward in seconds:", session)
+	}
 	var never time.Time
 	at = time.Unix(100000, 0)
 	setBack(time.Hour, &never, &at)
 	if !never.IsZero() || at.Unix() != 100000-3600 {
 		t.Error("set back:", never, at)
+	}
+	if setBack(-2*time.Hour, &at); at.Unix() != 100000+3600 {
+		t.Error("set forward:", at)
 	}
 	// Snapshots keep their cooldown and follow-up by the new clock.
 	s := &snapshots{cooldown: 10 * time.Minute, followUp: time.Minute}
@@ -164,6 +184,12 @@ func TestClockSetBack(t *testing.T) {
 	}
 	if l := eventLine(Record{T: 100000, Type: "event", Kind: "clock", Key: "stopped", Secs: 600}); !strings.Contains(l, "clock  set back while Azor was stopped, by at least 10m0s: the 10m0s after this mixes") {
 		t.Error(l)
+	}
+	if l := eventLine(Record{T: 100000, Type: "event", Kind: "clock", Key: "forward", Secs: 600}); !strings.Contains(l, "clock  set forward by 10m0s: no records carry times in the 10m0s before this") {
+		t.Error(l)
+	}
+	if !longEvents["clock"] {
+		t.Error("clock lines would be dropped after the retention")
 	}
 	if b := brief(State{}, time.Unix(100100, 0), func(_ time.Time, fn func(Record)) error { fn(r); return nil }); strings.Contains(b, "clock") {
 		t.Error("in the session line:", b)
@@ -1774,8 +1800,10 @@ func TestGapCauses(t *testing.T) {
 	g.add(Record{Kind: "gap", Key: "stopped", T: 2000, Secs: 1000}, from, to)
 	g.add(Record{Kind: "gap", Key: "paused", T: 4000, Secs: 1000}, from, to)
 	g.add(Record{Kind: "gap", T: 9000, Secs: 3000}, from, to) // cause not recorded
+	g.add(Record{Kind: "clock", Key: "forward", T: 6000, Secs: 600}, from, to)
+	g.add(Record{Kind: "clock", T: 7000, Secs: 900}, from, to) // set back: no time missing
 	got := g.describe(10000, 5000)
-	for _, want := range []string{"Azor not running 16m40s", "Azor paused 16m40s", "unknown 50m0s"} {
+	for _, want := range []string{"Azor not running 16m40s", "Azor paused 16m40s", "clock set forward 10m0s", "unknown 40m0s"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("%q lacks %q", got, want)
 		}

@@ -352,7 +352,10 @@ func eventLine(r Record) string {
 	case "clock":
 		d := time.Duration(r.Secs) * time.Second
 		what := fmt.Sprintf("set back by %s", d)
-		if r.Key == "stopped" {
+		switch r.Key {
+		case "forward":
+			return fmt.Sprintf("%s  clock  set forward by %s: no records carry times in the %s before this", at, d, d)
+		case "stopped":
 			what = fmt.Sprintf("set back while Azor was stopped, by at least %s", d)
 		}
 		return fmt.Sprintf("%s  clock  %s: the %s after this mixes records from before the change with new ones", at, what, d)
@@ -362,7 +365,7 @@ func eventLine(r Record) string {
 		case "stopped":
 			why = "Azor was stopped"
 		case "paused":
-			why = "Azor was running but did not measure: paused, the system stalled, or the clock was set forward"
+			why = "Azor was running but did not measure: paused or the system stalled; in records from versions before 2026-12-06 also a clock set forward"
 		}
 		return fmt.Sprintf("%s  GAP    no data for the previous %s (%s)", at, time.Duration(r.Secs)*time.Second, why)
 	case "space":
@@ -556,13 +559,13 @@ func (g groupCover) describe(total float64) string {
 // A gap without a cause (a first start, or a version before sessions) stays
 // "unknown": it may have been a reboot or a suspend.
 var gapNames = map[string]string{"boot": "computer off", "suspend": "suspended", "interrupted": "Azor interrupted",
-	"gap stopped": "Azor not running", "gap paused": "Azor paused", "lost": "not saved"}
+	"gap stopped": "Azor not running", "gap paused": "Azor paused", "lost": "not saved", "clock forward": "clock set forward"}
 
 type gapTimes map[string]float64
 
 func (g gapTimes) add(r Record, from, to time.Time) {
 	k := r.Kind
-	if k == "gap" {
+	if k == "gap" || k == "clock" {
 		k += " " + r.Key
 	}
 	if name, ok := gapNames[k]; ok && r.Secs > 0 {
@@ -573,7 +576,7 @@ func (g gapTimes) add(r Record, from, to time.Time) {
 func (g gapTimes) describe(total, recorded float64) string {
 	parts := []string{"recorded " + fmtSecs(int64(recorded))}
 	rest := total - recorded
-	for _, n := range []string{"before Azor's first record", "suspended", "computer off", "Azor not running", "Azor paused", "Azor interrupted", "not saved"} {
+	for _, n := range []string{"before Azor's first record", "suspended", "computer off", "Azor not running", "Azor paused", "Azor interrupted", "not saved", "clock set forward"} {
 		if v := min(g[n], max(rest, 0)); v >= 1 {
 			parts = append(parts, n+" "+fmtSecs(int64(v)))
 			rest -= v

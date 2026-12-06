@@ -625,28 +625,28 @@ func runDaemon() error {
 		}
 		// Round(0) drops the monotonic clock, which stops during suspend.
 		now = time.Now().Round(0)
-		slept, back := sleep.read()
+		slept, step := sleep.read()
 		if slept > 0 { // the boot clock went on while the monotonic one stood still
 			store(Record{T: now.Unix(), Type: "event", Kind: "suspend", Secs: int64(slept.Round(time.Second).Seconds())})
 		}
 		d := now.Sub(lastTick.Round(0)) // by the wall clock
-		if back > 0 {
-			// Every time kept goes back with the clock: each interval keeps its
+		if step != 0 {
+			// Every time kept moves with the clock: each interval keeps its
 			// real length, and measuring goes on without a break.
-			secs := int64(back.Round(time.Second).Seconds())
-			setBack(back, &lastFlush, &lastProc, &spaceAt, &desktopAt)
-			snaps.setBack(back)
-			hl.setBack(back)
-			dt.setBack(back)
+			secs := int64(step.Round(time.Second).Seconds()) // negative: set forward
+			setBack(step, &lastFlush, &lastProc, &spaceAt, &desktopAt)
+			snaps.setBack(step)
+			hl.setBack(step)
+			dt.setBack(step)
 			al.setBack(secs)
 			notified.setBack(secs)
 			setBackSecs(secs, &sessionEnd, &lastSaved, &st.WriteSince)
 			// Stored after the shifts, because storing sets lastSaved.
-			store(Record{T: now.Unix(), Type: "event", Kind: "clock", Secs: secs})
+			store(clockEvent(now.Unix(), step))
 			// A start after a crash must not take the old time for a set back.
 			cur.Last = now.Unix()
 			saveSession(dir, cur)
-			d += back
+			d += step
 		}
 		devices(now)
 		sessions(now)
@@ -665,6 +665,14 @@ func runDaemon() error {
 			if cfg.on("processes") {
 				_, _, st.Watch = ps.top(0, cfg.TopN, cfg.WatchProcs)
 			}
+			// The next figures of services and of the desktop count from now,
+			// not from before the gap.
+			svc.scan(userCgroup(), 0)
+			sys.scan(systemCgroup, 0)
+			if dt != nil {
+				dt.scan(0)
+			}
+			desktopAt = now
 			lastTick = now
 			continue
 		}
