@@ -266,7 +266,7 @@ func runDaemon() error {
 		}
 	}
 	keep(now, true)
-	last := lastSample(dir, now)
+	last, lastAny := lastRecords(dir, now)
 	lastSaved = last
 	prev, known := loadSession(dir)
 	cur := runInfo{Boot: bootID(), Start: now.Unix(), Last: now.Unix()}
@@ -286,17 +286,18 @@ func runDaemon() error {
 		if known {
 			knownUntil = 0 // a new boot: everything running started after the last run
 			if prev.Boot == cur.Boot {
-				knownUntil = max(prev.Last, last) // an earlier run saw what started before this
+				knownUntil = max(prev.Last, last, lastAny) // an earlier run saw what started before this, and reported what it recorded
 			}
 		}
 		progs = newPrograms("", cfg.WatchProcs, knownUntil)
+		progs.setSample(cfg.Sample)
 	}
 	if cfg.on("processes") {
 		_, _, st.Watch = ps.top(0, cfg.TopN, cfg.WatchProcs)
-		if progs != nil {
-			for _, e := range progs.update(now.Unix(), ps.procs) {
-				store(e)
-			}
+	}
+	if progs != nil {
+		for _, e := range progs.scan(now.Unix()) {
+			store(e)
 		}
 	}
 	lastFlush, lastProc, lastTick, day := now, now, now, now.YearDay()
@@ -595,6 +596,9 @@ func runDaemon() error {
 		if next, changed := mergeQuick(st.Facts, fresh, outs, outsOK); changed {
 			st.Facts = next
 			change("fact", next, t)
+			if progs != nil { // what started or ended just before: often the cause
+				store(progs.context(t.Unix()))
+			}
 			if cfg.on("facts") {
 				saveFacts(dir, next) // the baseline for the next start
 			}
@@ -631,7 +635,7 @@ func runDaemon() error {
 		devices(now)
 		sessions(now)
 		if progs != nil {
-			for _, e := range progs.alive(now.Unix()) {
+			for _, e := range append(progs.alive(now.Unix()), progs.tick(now.Unix())...) {
 				store(e)
 			}
 		}
@@ -685,11 +689,6 @@ func runDaemon() error {
 			lastProc = now
 			if cfg.on("processes") {
 				st.CPU, st.Mem, st.Watch = ps.top(d.Seconds(), cfg.TopN, cfg.WatchProcs)
-				if progs != nil {
-					for _, e := range progs.update(now.Unix(), ps.procs) {
-						store(e)
-					}
-				}
 				all := svc.scan(userCgroup(), d.Seconds())
 				svcNames = nil
 				for _, p := range all {

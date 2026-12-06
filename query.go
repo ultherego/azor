@@ -439,6 +439,23 @@ func eventLine(r Record) string {
 			return fmt.Sprintf("%s  link   %s: dropped and came back between reads (%.0f carrier changes), now %s", at, r.Key, r.Val, r.New)
 		}
 		return fmt.Sprintf("%s  link   %s: %s -> %s", at, r.Key, orNone(r.Old), orNone(r.New))
+	case "context":
+		var what []string
+		if r.New != "" {
+			what = append(what, "started "+r.New)
+		}
+		if r.Old != "" {
+			what = append(what, "ended "+r.Old)
+		}
+		switch {
+		case len(what) > 0 && r.Routine != "":
+			what = append(what, "routine: "+r.Routine)
+		case r.Routine != "":
+			what = []string{"only routine: " + r.Routine}
+		case len(what) == 0:
+			what = []string{"no process started or ended"}
+		}
+		return fmt.Sprintf("%s  ctx    %d s before: %s", at, r.Secs, strings.Join(what, "; "))
 	case "program":
 		if r.New == "ended" {
 			return fmt.Sprintf("%s  prog   %s ended after %s", at, r.Key, fmtSecs(r.Secs))
@@ -1156,7 +1173,7 @@ func brief(s State, now time.Time, events func(time.Time, func(Record)) error) s
 	}
 	last, count := map[string]Record{}, map[string]int{}
 	if err := events(now, func(r Record) {
-		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" {
+		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" || r.Kind == "context" {
 			return
 		}
 		k := r.Kind + " " + r.Key

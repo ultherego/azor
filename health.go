@@ -137,6 +137,20 @@ func atLeastOne(what string) func(float64, string) string {
 	}
 }
 
+// ntpSynced tells whether the clock is synchronized as timedatectl does (the
+// kernel's bound on the clock's error is under 16 s), without starting the
+// timedated service, which would show in a change's context.
+func ntpSynced() (string, bool) {
+	var tx syscall.Timex // all zero: only reads
+	if _, err := syscall.Adjtimex(&tx); err != nil {
+		return "", false
+	}
+	if tx.Maxerror < 16000000 {
+		return "yes", true
+	}
+	return "no", true
+}
+
 // command runs a program only when it is installed.
 func command(name string, args ...string) (string, bool) {
 	p, err := exec.LookPath(name)
@@ -196,7 +210,7 @@ func (h *health) list() []check {
 			return ""
 		}},
 		{name: "package_lists_age", state: h.syncAge, slow: true},
-		{name: "clock_sync", slow: true, settle: true, state: func() (string, bool) { return command("timedatectl", "show", "-p", "NTPSynchronized", "--value") },
+		{name: "clock_sync", slow: true, settle: true, state: ntpSynced,
 			problem: func(_ float64, s string) string {
 				if s == "no" {
 					return "clock not synchronized"

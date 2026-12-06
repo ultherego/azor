@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -21,15 +21,18 @@ import (
 func usbDevices(root string) (counts, ids map[string]string) {
 	n := map[string]int{}
 	nums := map[string][]string{}
-	m, _ := filepath.Glob(root + "/sys/bus/usb/devices/*/idVendor")
-	for _, f := range m {
-		d := filepath.Dir(f)
-		if readStr(d+"/bDeviceClass") == "09" { // hubs come and go with their ports
+	for _, e := range dirNames(root+"/sys/bus/usb/devices", nil) {
+		if strings.Contains(e, ":") { // an interface of a device
+			continue
+		}
+		d := root + "/sys/bus/usb/devices/" + e
+		vendor := readStr(d + "/idVendor")
+		if vendor == "" || readStr(d+"/bDeviceClass") == "09" { // hubs come and go with their ports
 			continue
 		}
 		name := strings.TrimSpace(readStr(d+"/manufacturer") + " " + readStr(d+"/product"))
 		if name == "" {
-			name = readStr(d+"/idVendor") + ":" + readStr(d+"/idProduct")
+			name = vendor + ":" + readStr(d+"/idProduct")
 		}
 		name = cleanTo(name, 60)
 		n[name]++
@@ -62,19 +65,22 @@ func usbReconnects(oldCounts, oldIDs, counts, ids map[string]string) []string {
 // down and up between two reads shows as a higher count with the same state.
 func netLinks(root string) (states map[string]string, changes map[string]int64) {
 	states, changes = map[string]string{}, map[string]int64{}
-	m, _ := filepath.Glob(root + "/sys/class/net/*/operstate")
-	for _, f := range m {
-		d := filepath.Dir(f)
-		if _, err := os.Stat(d + "/device"); err != nil { // virtual: bridges, tunnels, containers
+	for _, e := range dirNames(root+"/sys/class/net", nil) {
+		d := root + "/sys/class/net/" + e
+		var st syscall.Stat_t
+		if syscall.Stat(d+"/device", &st) != nil { // virtual: bridges, tunnels, containers
 			continue
 		}
-		v := readStr(f)
+		v := readStr(d + "/operstate")
+		if v == "" {
+			continue
+		}
 		if s, ok := readNum(d + "/speed"); ok && s > 0 && v == "up" {
 			v += fmt.Sprintf(" %.0f Mb/s", s)
 		}
-		states[filepath.Base(d)] = v
+		states[e] = v
 		if c, ok := readNum(d + "/carrier_changes"); ok {
-			changes[filepath.Base(d)] = int64(c)
+			changes[e] = int64(c)
 		}
 	}
 	return states, changes

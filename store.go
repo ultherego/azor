@@ -36,8 +36,9 @@ type Record struct {
 	Key      string             `json:"key,omitempty"`
 	Val      float64            `json:"val,omitempty"`
 	Secs     int64              `json:"secs,omitempty"`
-	Wt       map[string]float64 `json:"wt,omitempty"`  // summaries: seconds behind a metric, when fewer than Secs
-	Src      string             `json:"src,omitempty"` // long-term records: the day file they come from
+	Wt       map[string]float64 `json:"wt,omitempty"`      // summaries: seconds behind a metric, when fewer than Secs
+	Src      string             `json:"src,omitempty"`     // long-term records: the day file they come from
+	Routine  string             `json:"routine,omitempty"` // context events: names that start in most minutes anyway
 }
 
 // share is the part of a record's length that a metric was read in: 1 for
@@ -170,7 +171,14 @@ func lastFacts(dir string, now time.Time, days int) (f map[string]string) {
 }
 
 // lastSample reads only the newest day files, from the end.
-func lastSample(dir string, now time.Time) (last int64) {
+func lastSample(dir string, now time.Time) int64 {
+	last, _ := lastRecords(dir, now)
+	return last
+}
+
+// lastRecords is the time of the newest sample and of the newest record of
+// any kind before now.
+func lastRecords(dir string, now time.Time) (last, newest int64) {
 	fs := dayFiles(dir)
 	for i := len(fs) - 1; i >= 0 && i >= len(fs)-2 && last == 0; i-- {
 		f, err := os.Open(filepath.Join(dir, fs[i]))
@@ -183,8 +191,11 @@ func lastSample(dir string, now time.Time) (last int64) {
 		sc.Buffer(make([]byte, 64<<10), 4<<20)
 		for sc.Scan() {
 			var r Record
-			if json.Unmarshal(sc.Bytes(), &r) == nil && r.Type == "sample" && r.T <= now.Unix() {
-				last = max(last, r.T)
+			if json.Unmarshal(sc.Bytes(), &r) == nil && r.T <= now.Unix() {
+				newest = max(newest, r.T)
+				if r.Type == "sample" {
+					last = max(last, r.T)
+				}
 			}
 		}
 		f.Close()

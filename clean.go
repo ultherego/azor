@@ -52,7 +52,7 @@ func cleanFacts(m map[string]string) map[string]string {
 }
 
 func (r *Record) clean() {
-	r.Kind, r.Key, r.Old, r.New = clean(r.Kind), clean(r.Key), clean(r.Old), clean(r.New)
+	r.Kind, r.Key, r.Old, r.New, r.Routine = clean(r.Kind), clean(r.Key), clean(r.Old), clean(r.New), clean(r.Routine)
 	for _, l := range [][]proc{r.CPU, r.Mem, r.Watch, r.Services, r.Desktop, r.System} {
 		cleanProcs(l)
 	}

@@ -8,18 +8,128 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
 // Every source read by Azor is listed in this file. Nothing here needs root,
 // and nothing reads command lines, window titles, file contents or network data.
 
+// readBufs are buffers for reading small files. os.ReadFile allocates a page
+// for every file in /sys (each one says it is that large); read every sample,
+// that was most of what Azor allocated, and so most of its CPU went to
+// collecting the garbage.
+var readBufs = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
+
 func readStr(p string) string {
-	b, err := os.ReadFile(p)
+	bp := readBufs.Get().(*[]byte)
+	s, whole := readSmall(p, *bp)
+	readBufs.Put(bp)
+	if !whole {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return ""
+		}
+		s = string(b)
+	}
+	return strings.TrimSpace(s)
+}
+
+// readSmall reads a whole file into buf, "" when it cannot be read; false
+// when the file does not fit.
+func readSmall(p string, buf []byte) (string, bool) {
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", true
+	}
+	defer syscall.Close(fd)
+	n := 0
+	for n < len(buf) {
+		m, err := syscall.Read(fd, buf[n:])
+		switch {
+		case err == syscall.EINTR:
+			continue
+		case err != nil:
+			return "", true
+		case m == 0:
+			return string(buf[:n]), true
+		}
+		n += m
+	}
+	return "", false
+}
+
+var direntBufs = sync.Pool{New: func() any { b := make([]byte, 8<<10); return &b }}
+
+// dirNames lists a directory into names (reused), like Readdirnames but
+// without allocating a new read buffer each time.
+func dirNames(dir string, names []string) []string {
+	names = names[:0]
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return names
+	}
+	defer syscall.Close(fd)
+	bp := direntBufs.Get().(*[]byte)
+	defer direntBufs.Put(bp)
+	for {
+		n, err := syscall.ReadDirent(fd, *bp)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil || n <= 0 {
+			return names
+		}
+		_, _, names = syscall.ParseDirent((*bp)[:n], -1, names)
+	}
+}
+
+// procIDs lists the process ids with one read of /proc (a glob of
+// /proc/*/stat would also list the directory of each process); names is
+// reused.
+func procIDs(root string, names []string) []string {
+	names = dirNames(root+"/proc", names)
+	out := names[:0]
+	for _, n := range names {
+		if n != "" && n[0] >= '0' && n[0] <= '9' {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// procStats lists /proc/PID/stat of every process.
+func procStats(root string) []string {
+	ids := procIDs(root, nil)
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = root + "/proc/" + id + "/stat"
+	}
+	return out
+}
+
+// readProc reads a small /proc file into buf with three system calls
+// (os.ReadFile also asks for its size, which /proc files do not have).
+func readProc(p string, buf []byte) string {
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(b))
+	defer syscall.Close(fd)
+	for {
+		n, err := syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil || n <= 0 {
+			return ""
+		}
+		if n == len(buf) { // longer than expected: read it whole
+			return readStr(p)
+		}
+		return string(buf[:n])
+	}
 }
 
 func readNum(p string) (float64, bool) {
@@ -477,9 +587,8 @@ type proc struct {
 }
 
 type procScan struct {
-	prev  map[string]uint64
-	root  string     // "" in production, a fixture directory in tests
-	procs []procInfo // every process with memory in the last scan, for programs
+	prev map[string]uint64
+	root string // "" in production, a fixture directory in tests
 }
 
 // parseProcStat takes the name from inside the outermost parentheses, as
@@ -502,31 +611,29 @@ func parseProcStat(s string) (name, start string, ticks uint64, rssPages float64
 // top returns the busiest and largest processes by name only (comm, at most
 // 15 characters); same-named processes are added together.
 func (p *procScan) top(seconds float64, n int, watch []string) (cpu, mem, watched []proc) {
-	files, _ := filepath.Glob(p.root + "/proc/[0-9]*/stat")
+	files, buf := procStats(p.root), make([]byte, 1024)
 	cur := make(map[string]uint64, len(files))
 	ct, rs := map[string]float64{}, map[string]float64{}
 	page := float64(os.Getpagesize()) / (1 << 20)
-	p.procs = p.procs[:0]
+	up := 0.0 // seconds since boot
+	if f := strings.Fields(readStr(p.root + "/proc/uptime")); len(f) > 0 {
+		up, _ = strconv.ParseFloat(f[0], 64)
+	}
 	for _, f := range files {
-		name, start, ticks, rss, ok := parseProcStat(readStr(f))
+		name, start, ticks, rss, ok := parseProcStat(readProc(f, buf))
 		if !ok {
 			continue
 		}
 		key := f + "@" + start
 		cur[key] = ticks
-		c := 0.0
 		if old, seen := p.prev[key]; seen && ticks > old && seconds > 0 {
-			c = float64(ticks-old) / seconds // 100 ticks/s = percent
-			ct[name] += c
+			ct[name] += float64(ticks-old) / seconds // 100 ticks/s = percent
+		} else if st, err := strconv.ParseFloat(start, 64); !seen && seconds > 0 && err == nil {
+			// started since the last scan, so all its CPU falls in this one (one
+			// the last scan missed counts its average since it started)
+			ct[name] += float64(ticks) / max(seconds, up-st/100)
 		}
 		rs[name] += rss * page
-		if rss > 0 { // not a kernel thread or a zombie
-			pid, err1 := strconv.Atoi(filepath.Base(filepath.Dir(f)))
-			st, err2 := strconv.ParseUint(start, 10, 64)
-			if err1 == nil && err2 == nil {
-				p.procs = append(p.procs, procInfo{pid: pid, name: name, start: st, cpu: c, mb: rss * page})
-			}
-		}
 	}
 	p.prev = cur
 	pick := func(m map[string]float64, min float64) (out []kv) {

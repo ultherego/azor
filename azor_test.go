@@ -1096,6 +1096,9 @@ func TestAuditFixes(t *testing.T) {
 	if lastSample(d, now) != now.Unix()-50 {
 		t.Fatal(lastSample(d, now))
 	}
+	if _, newest := lastRecords(d, now); newest != now.Unix()-40 {
+		t.Fatal("the newest record of any kind:", newest)
+	}
 }
 
 func TestWriteFailureIsVisible(t *testing.T) {
@@ -2449,53 +2452,222 @@ func TestPrograms(t *testing.T) {
 		}
 		return strings.Join(s, "|")
 	}
-	ps, g := &procScan{root: r}, newPrograms(r, []string{"tool"}, 0)
-	ps.top(0, 5, nil)
-	if got := line(g.update(2000, ps.procs)); got != "game started 1050 0|tool started 1080 0" {
+	g := newPrograms(r, []string{"tool"}, 0)
+	g.self = 9999 // not the test's own pid, which may be a fixture's
+	if got := line(g.tick(2000)); got != "game started 1050 0|tool started 1080 0" {
 		t.Fatal(got)
 	}
-	proc(103, "editor", 6000, 7000, 100) // a full thread for the minute
-	ps.top(60, 5, nil)
-	if got := line(g.update(2060, ps.procs)); got != "editor started 1070 0" {
+	proc(103, "editor", 3000, 7000, 100) // half a thread since the first full read
+	if got := line(g.tick(2030)); got != "" {
+		t.Fatal("busy before a full minute:", got)
+	}
+	if got := line(g.tick(2060)); got != "editor started 1070 0" {
 		t.Fatal("busy program:", got)
 	}
-	if got := line(g.alive(2061)); got != "" {
+	// A new program is seen at the next sample: a large one at once, a busy
+	// one once it has used 30 s of CPU; a short burst is not a program.
+	proc(106, "newgame", 0, 106500, 2*gb)   // 2065
+	proc(107, "encoder", 2900, 106800, 100) // 2068
+	proc(108, "make", 500, 107000, 100)
+	if got := line(g.tick(2070)); got != "newgame started 2065 0" {
+		t.Fatal("a new large program:", got)
+	}
+	proc(107, "encoder", 3100, 106800, 100)
+	if got := line(g.tick(2080)); got != "encoder started 2068 0" {
+		t.Fatal("a new busy program:", got)
+	}
+	if got := line(g.alive(2081)); got != "" {
 		t.Fatal("ended while running:", got)
 	}
 	gone(101)
-	if got := line(g.alive(2062)); got != "game ended 1050 1012" {
+	if got := line(g.alive(2082)); got != "game ended 1050 1032" {
 		t.Fatal(got)
 	}
-	proc(103, "editor", 6000, 7000, 0) // a zombie does not run
-	if got := line(g.alive(2064)); got != "editor ended 1070 994" {
+	proc(103, "editor", 3000, 7000, 0) // a zombie does not run
+	if got := line(g.alive(2084)); got != "editor ended 1070 1014" {
 		t.Fatal(got)
 	}
 	gone(104) // a watched name whose process was replaced by a new one: still running
-	proc(107, "tool", 0, 9000, 10)
-	if got := line(g.alive(2066)); got != "" {
+	proc(109, "tool", 0, 9000, 10)
+	if got := line(g.alive(2086)); got != "" {
 		t.Fatal("replaced process ended a watched name:", got)
 	}
-	gone(107)
-	if got := line(g.alive(2068)); got != "tool ended 1080 988" {
+	gone(109)
+	if got := line(g.alive(2088)); got != "tool ended 1080 1008" {
+		t.Fatal(got)
+	}
+	gone(106)                            // a full read without the program ends it,
+	proc(107, "encoder", 0, 108900, 100) // and so does another process with its pid
+	if got := line(g.scan(2090)); got != "encoder ended 2068 22|newgame ended 2065 25" {
 		t.Fatal(got)
 	}
 	// A restart of Azor: what started before its last record is not new,
 	// but its end is. A large process is reported with its own start, not
 	// that of an older small process of the same name.
-	gone(103)
-	proc(101, "game", 0, 60000, 2*gb)    // the same pid again, another process: 1600
-	proc(108, "tool", 0, 7000, 10)       // 1070, before the last record
-	proc(110, "python3", 0, 90000, 2*gb) // 1900
-	proc(111, "python3", 0, 500, 100)    // 1005, small
-	g2 := newPrograms(r, []string{"tool"}, 1500)
-	ps.top(0, 5, nil)
-	if got := line(g2.update(2100, ps.procs)); got != "game started 1600 0|python3 started 1900 0" {
+	proc(110, "python3", 0, 108500, 2*gb) // 2085
+	proc(111, "python3", 0, 500, 100)     // 1005, small
+	proc(112, "tool", 0, 107500, 10)      // 2075, before the last record
+	g2 := newPrograms(r, []string{"tool"}, 2080)
+	g2.self = 9999
+	if got := line(g2.tick(2100)); got != "python3 started 2085 0" {
 		t.Fatal(got)
 	}
-	gone(108)
-	ps.top(60, 5, nil)
-	if got := line(g2.update(2160, ps.procs)); got != "tool ended 1070 1090" {
-		t.Fatal("a scan without the program ends it:", got)
+	gone(112)
+	if got := line(g2.scan(2110)); got != "tool ended 2075 35" {
+		t.Fatal(got)
+	}
+}
+
+func TestProgramContext(t *testing.T) {
+	r := t.TempDir()
+	proc := func(pid, parent int, name string, start uint64, rss int) {
+		put(t, r, map[string]string{fmt.Sprintf("proc/%d/stat", pid): fmt.Sprintf("%d (%s) S %d 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 1000 %d 0", pid, name, parent, start, rss)})
+	}
+	gone := func(pid int) { os.RemoveAll(filepath.Join(r, "proc", fmt.Sprint(pid))) }
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 1000", "proc/meminfo": "MemTotal: 16000000 kB"})
+	proc(2, 0, "kthreadd", 0, 0)
+	proc(10, 1, "Old.exe", 100000, 5000) // running since 2000
+	proc(11, 1, "editor", 100000, 2000)
+	g := newPrograms(r, nil, 1<<40)
+	g.self = 9999 // Azor itself, here
+	g.tick(3000)
+	ctx := func(now int64) string {
+		l := eventLine(g.context(now))
+		return l[strings.Index(l, "ctx"):]
+	}
+	proc(20, 1, "launcher", 200100, 100) // 3001
+	proc(21, 1, "wrapper", 200100, 200)
+	proc(22, 9999, "journalctl", 200100, 300) // a command of Azor's own
+	proc(23, 0, "kworker/1:0", 200100, 0)
+	g.tick(3002)
+	gone(10)
+	g.tick(3004)
+	if got := ctx(3005); got != "ctx    20 s before: started wrapper, launcher; ended Old.exe" {
+		t.Fatal(got)
+	}
+	if got := ctx(3030); got != "ctx    20 s before: no process started or ended" {
+		t.Fatal("outside the window:", got)
+	}
+	g.tick(3029) // a sample before: what ends next is timed
+	for i, n := range []string{"w1", "w2", "w3", "dup", "dup", "w4", "w5", "w6"} {
+		proc(30+i, 1, n, 203000, 600-50*i) // 3030
+	}
+	gone(21) // started and ended within the window: in both lists
+	g.tick(3031)
+	if got := ctx(3032); got != "ctx    20 s before: started w1, w2, w3, dup (2), w4, +2 more; ended wrapper" {
+		t.Fatal("the largest first, at most five:", got)
+	}
+	// A script's polling loop starts the same name in most minutes: it is
+	// listed apart, as routine. A game that failed and was started again
+	// within a minute is not routine.
+	for pid := 30; pid < 38; pid++ {
+		gone(pid)
+	}
+	for i := 0; i < 10; i++ { // minutes 51 to 60
+		at := int64(3060 + 60*i)
+		proc(60+i, 1, "poll", uint64(at-1000)*100, 50)
+		g.tick(at)
+		gone(60 + i)
+		g.tick(at + 2)
+	}
+	proc(70, 1, "Game.exe", (3681-1000)*100, 3000)
+	g.tick(3682)
+	gone(70)
+	g.tick(3686)
+	proc(71, 1, "Game.exe", (3690-1000)*100, 3000)
+	proc(72, 1, "poll", (3690-1000)*100, 50)
+	g.tick(3692)
+	if got := ctx(3700); got != "ctx    20 s before: started Game.exe (2); ended Game.exe; routine: poll" {
+		t.Fatal("routine apart:", got)
+	}
+	gone(71)
+	gone(72)
+	g.tick(3702)
+	proc(73, 1, "poll", (3755-1000)*100, 50)
+	g.tick(3756)
+	if got := ctx(3760); got != "ctx    20 s before: only routine: poll" {
+		t.Fatal(got)
+	}
+	// After a suspend the processes that are gone ended at some time during
+	// it, not just before the change: they are not listed as ended.
+	proc(80, 1, "player", (3762-1000)*100, 3000)
+	g.tick(3762)
+	gone(80)
+	g.tick(5000)
+	if got := ctx(5001); got != "ctx    20 s before: no process started or ended" {
+		t.Fatal("an end during a suspend:", got)
+	}
+}
+
+func TestProgramTiming(t *testing.T) {
+	r := t.TempDir()
+	proc := func(pid int, name, state string, start uint64, rss int) {
+		put(t, r, map[string]string{fmt.Sprintf("proc/%d/stat", pid): fmt.Sprintf("%d (%s) %s 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 1000 %d 0", pid, name, state, start, rss)})
+	}
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 1000", "proc/meminfo": "MemTotal: 16000000 kB"})
+	g := newPrograms(r, nil, 1<<40)
+	g.self = 9999
+	ctx := func(now int64) string {
+		l := eventLine(g.context(now))
+		return l[strings.Index(l, "ctx"):]
+	}
+	// A sample of 15 s: listings 15 s apart time the ends, and the context
+	// reaches further back.
+	g.setSample(15 * time.Second)
+	g.tick(3000)
+	proc(10, "short", "S", (3010-1000)*100, 100)
+	g.tick(3015)
+	os.RemoveAll(filepath.Join(r, "proc/10"))
+	g.tick(3030)
+	if got := ctx(3031); got != "ctx    30 s before: started short; ended short" {
+		t.Fatal("a longer sample:", got)
+	}
+	// A zombie has ended; collected later, it is not listed again.
+	proc(11, "worker", "S", (3040-1000)*100, 100)
+	g.tick(3045)
+	proc(11, "worker", "Z", (3040-1000)*100, 0)
+	g.tick(3060)
+	if got := ctx(3061); got != "ctx    30 s before: started worker; ended worker" {
+		t.Fatal("a zombie:", got)
+	}
+	os.RemoveAll(filepath.Join(r, "proc/11"))
+	g.tick(3075)
+	if got := ctx(3076); got != "ctx    30 s before: ended worker" {
+		t.Fatal("a zombie collected:", got)
+	}
+	// The clock is set an hour forward: the boot time moves with it.
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 4600", "proc/uptime": "2082.00 1000.00"})
+	proc(12, "launched", "S", 208100, 100) // 1 s before, by the boot clock
+	g.tick(6682)
+	if got := ctx(6683); g.btime != 4600 || got != "ctx    30 s before: started launched" {
+		t.Fatal("the clock was set:", g.btime, got)
+	}
+	// A process that cannot be read is not tried again every sample.
+	put(t, r, map[string]string{"proc/13/stat": "unreadable"})
+	g.tick(6684)
+	if e := g.known[13]; e == nil || !e.skip {
+		t.Fatal("an unreadable process:", e)
+	}
+}
+
+func TestTopCountsNewProcesses(t *testing.T) {
+	r := t.TempDir()
+	put(t, r, map[string]string{"proc/uptime": "1000.00 5000.00", "proc/1/stat": statLine(1, "old", 1000, 100, 100)})
+	ps := &procScan{root: r}
+	ps.top(0, 5, nil)
+	put(t, r, map[string]string{
+		"proc/uptime": "1060.00 5000.00",
+		"proc/1/stat": statLine(1, "old", 4000, 100, 100),      // 3000 ticks over 60 s: half a thread
+		"proc/2/stat": statLine(2, "young", 1800, 103000, 100), // started 30 s ago: all its CPU is in this minute
+		"proc/3/stat": statLine(3, "missed", 80000, 6000, 100), // not seen before, but 1000 s old: its average
+	})
+	cpu, _, _ := ps.top(60, 5, nil)
+	var got []string
+	for _, p := range cpu {
+		got = append(got, fmt.Sprintf("%s %.0f", p.Name, p.CPU))
+	}
+	if s := strings.Join(got, "|"); s != "missed 80|old 50|young 30" {
+		t.Fatal(s)
 	}
 }
 
@@ -2565,12 +2737,11 @@ func TestProgramEventsInOrder(t *testing.T) {
 		t.Error(l)
 	}
 	got := brief(State{}, time.Unix(2100, 0), func(_ time.Time, fn func(Record)) error {
-		for _, r := range es[:1] {
-			fn(r)
-		}
+		fn(es[0])
+		fn(Record{T: 1013, Type: "event", Kind: "context", Key: "before", New: "game", Secs: 20})
 		return nil
 	})
 	if got != briefHead+"no problems now" {
-		t.Error("programs reach the hook line:", got)
+		t.Error("programs or their context reach the hook line:", got)
 	}
 }
