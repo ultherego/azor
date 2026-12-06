@@ -1,6 +1,6 @@
 ---
 name: azor
-description: Local desktop telemetry history recorded by Azor. Use when the user asks what happened on the computer earlier, why fans were loud, why it was hot, slow or stuttering, what used CPU, GPU, VRAM, RAM, disk or network at some time, what changed (packages, configuration, kernel, services), whether an update made things worse, why the computer froze, rebooted or slept, what keeps happening, whether a reboot is needed, whether a backup or other timer ran, whether the desktop, compositor or panel restarted, whether a USB device or network link dropped, which refresh rate is set, how long the boot took, or about current load and temperatures.
+description: Local desktop telemetry history recorded by Azor. Use when the user asks what happened on the computer earlier, why fans were loud or which fan is loud, why it was hot, slow or stuttering, what used CPU, GPU, VRAM, RAM, disk or network at some time, what changed (packages, configuration, kernel, services), whether an update made things worse, why the computer froze, rebooted or slept, what keeps happening, whether a reboot is needed, whether a disk reports health (SMART) warnings, whether a backup or other timer ran, whether the desktop, compositor or panel restarted, whether a USB device or network link dropped, which refresh rate is set, how long the boot took, or about current load and temperatures.
 ---
 
 # Azor
@@ -23,10 +23,15 @@ Azor is a small daemon that records the computer's state every few seconds, also
 | what keeps coming back | `azor problems` (default 30 days) |
 | the same views as JSON | `azor json now`, `azor json events 24h`, `azor json snapshots`, `azor json timers`, `azor json health` |
 | what this computer can measure | `azor hardware` |
+| sources that are off until the user installs or enables them as root (motherboard fans, SATA disk temperatures, smartd), with the install and enable commands | `azor docs` |
 | is Azor itself working, how much disk its history uses | `azor status`, `systemctl --user status azor` |
 | settings in use, configuration files it watches | `azor config`, `azor files` |
 | whether alerts also show as desktop notifications (off by default; switch with `azor notify on\|off` only when the user asks) | `azor notify` |
 | raw records (may name programs and files; ask before sharing them) | `azor export 1h` |
+
+Spans: `azor snapshots` defaults to 7 days, `azor problems` to 30, and `azor events`, `peaks` and every `azor json` view to 24 hours; always pass a span (`azor json snapshots 7d`): an empty list without one does not mean there were none.
+
+Inside a sandbox (such as Claude Code's), `azor desktop` and `azor timers` may not reach the session bus or the compositor: missing `display_server` or `output` lines, or `UNKNOWN: user timers could not be read`, then mean "not readable from here", not "absent". `azor` itself reads the daemon's saved state and is not affected; ask the user before running a command outside the sandbox.
 
 HH:MM means its latest past occurrence; a range of HH:MM times under a day that reaches past now ends now (`azor range 12:00 15:00` at 14:00 is today 12:00 until now, and says so). Check the `Range` line for the dates actually used. Durations such as `24h` or `7d` count back from now. Every sample is kept for the retention (7 days by default); older periods have hourly summaries for 30 days and daily ones for 90 days. `azor range`, `peaks`, `compare` and `events` read them for the part of a range before the oldest samples and say so ("N samples and M hourly or daily summaries"); summaries hold averages, peaks and events, but no processes, services or idle split. All history stays under `max_disk` (200 MB by default); when it would not, the oldest days lose their samples early and, if still needed, the oldest summaries go.
 
@@ -37,7 +42,8 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 3. Read `azor events` for the same range. Put alerts, changes, boots, suspends, gaps and failures in time order and look at what came just before the symptom. If an alert has a snapshot, read it: it names who was busy at that moment.
 4. Look at processes and services in the range: which ones peaked, and when.
 5. Separate what was measured from what you conclude. Give times and numbers. A coincidence in time is not proof of a cause; say so.
-6. Before reading log messages or configuration files, ask the user: they may hold private data. Keep `journalctl` to the unit and the range you found.
+6. For fans, noise or disks, first check that the source is on: the `Not enabled` line of `azor health` names every missing source (`azor hardware` shows fans and SATA temperatures, not smartd). Then say what cannot be answered, show the commands from `azor docs` for that source, including installing its package when it is missing (`smartd … is not installed`, no `sensors-detect`), and ask the user to run them in a separate terminal (they need sudo; never run them yourself), followed by `systemctl --user restart azor`. Do not guess from the sensors that remain.
+7. Before reading log messages or configuration files, ask the user: they may hold private data. Keep `journalctl` to the unit and the range you found.
 
 ## Reading the output
 
@@ -56,10 +62,20 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 ### Averages and peaks
 - Each stored sample is an average over its interval (about 10 s); the peak is the highest of reads every few seconds within it. Spikes shorter than a read can be missed.
 - "peak within the sample ending HH:MM" is the end of that interval, not the exact moment.
-- In the timeline, `(~N)` marks the peak of a sample longer than the row: it may lie outside that row.
+- `azor range` has a timeline of 12 rows (the range divided by 12) with average and (peak) of CPU, CPU temperature, GPU, GPU temperature, power, `GPU fan` and RAM. A `~` before the peak means a sample crosses the row's edge, which is nearly always: the peak may lie up to one sample (about 10 s) outside the row, or up to an hour or a day where only summaries are left. Motherboard fans are not in the timeline, only in the metric table.
 - Averages are weighted by time. Older samples without a recorded length are estimated; a note says so.
 
+### The state now (`azor`)
+- `State at HH:MM:SS (N ago)` is the age of the newest reading. With `WARNING: state is stale, the daemon may have stopped` the numbers are old: check `azor status` and `systemctl --user status azor` first.
+- `load average 1m` has no unit (runnable tasks). `zram data` is what was swapped to zram, `zram RAM use` its compressed size. `video engine` is GPU video decode/encode load. A disk's `busy` is the share of time it had I/O in flight.
+- The `Desktop` block repeats desktop parts that also appear under `User services`: do not add them up. A leading `-` in a name means it runs inside the display server's unit.
+- User services named `app-<launcher>-<app>` (for example `app-flatpak-…`) are programs started from that launcher; their use belongs to the app, not to the launcher.
+- `azor hardware`, snapshots and JSON use metric keys, the other views labels; `azor hardware` lists every key with its value, so match them there (`psi_io` = Pressure I/O stall, `disk_over` = Disks above own warning point, `load1` = CPU load average 1m, `gpu_fan` = GPU fan).
+
 ### CPU, memory, GPU
+- In `azor range`, `Service X: RAM A -> B MB` is the first and the last reading in the range; after `peak` come the highest CPU, cache, VRAM, `disk N MB/s` (read and write together) and `waits for` values. `Service system X` is a system unit.
+- System-wide `Pressure CPU/memory/I/O stall %` is the share of the last 10 s in which at least one task waited for that resource; `blocked on I/O` is the number of tasks stuck waiting for disks. Sustained memory or I/O stall explains stutter better than load.
+- `gpu_level` (amdgpu performance level): `manual` usually means a GPU tuning tool applied its own clocks or fan curve, `auto` that the driver decides; repeated changes follow that tool, not a fault.
 - Process and service CPU is relative to one thread: 100% = one full thread, so a busy game can show 300%.
 - Service RAM is the memory of the programs. Caches are shown apart as "+N MB cache": copies of files read or written, and the kernel's records of files and folders walked (an indexer or a snapshot tool can collect gigabytes of these). The kernel drops them when memory is needed: a large cache is not a leak. Records before 2026-11-26 count all of it as program memory, and those before 2026-11-28 count the file records; `azor range` compares only records measured the same way.
 - Summed RAM of same-named processes counts shared memory more than once.
@@ -67,12 +83,30 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 - "waits for CPU / memory / disk N%" (pressure stall) is the share of time a service was waiting for that resource; it explains stutter better than load alone.
 - GPU memory and hotspot (junction) temperatures run higher than the core. An alert fires 10 °C below the limit the device reports; compare with that limit before calling it dangerous.
 
+### `azor hardware` and `azor health`
+- `azor hardware`: the GPU in use, `Disk temperature sensors: N, system fan sensors: N (M turning)`, then every known metric that is `not available` here, then each metric with its current value, the alert limit Azor uses (`alert at`) and the limit the device itself reports (`device limit`). It is a fresh reading, not history.
+- Health checks: `link_width` is the GPU's PCIe lane width (`reduced: x8 of x16` is a problem); `package_lists_age` is the date of the last package database sync, so its daily `health` event is routine; `config_to_merge` counts `.pacnew` files; `clock_sync` is NTP sync; `pci_corrected` errors were fixed by the hardware and raise no ATTENTION, but a fast-growing count points to a link or device; `network_errors` is receive and send errors of physical network cards since boot; `boot_time` counts from power-on, including firmware and boot loader.
+- `azor health`: one line per check with its current value, `Not available here:` (checks this computer cannot answer: not done, not "fine"), `Not enabled (needs root once, see azor docs):` (sources the user has not switched on), then `ATTENTION:` per problem or "No problems found by these checks". `oom_kills`, `pci_*`, `suspend_failures` and `network_errors` count since boot; `core_dumps` and `device_crash_dumps` count what is kept on disk now. A growing count or a changed value is a `health` event in `azor events`.
+- A `Not enabled` source means that part of the question cannot be answered, not that it is fine.
+
+### Fans and noise
+- In `azor`, `range` and `peaks` a fan `fan.NAME` shows as `System NAME` (`System fan2`; ` fan` is added when the label lacks it). `fan.NAME` (RPM) is one fan of the motherboard or another non-GPU chip; `system_fan` is the fastest of them at each read, and `gpu_fan` the graphics card's. NAME is the driver's label; without one it is the header number (`fan2`), with the chip name added when several chips have fans. The numbers are the board's header numbers, not what is plugged in: tell the user which header ran how fast and let them match it (a pump usually runs at a steady high speed, case fans follow temperature).
+- A fan appears only after it has turned since Azor started; headers that never turned are left out. A fan that stops later stays and reads 0: a fan at 0 under load, or a pump at 0, is worth saying.
+- To find the source of noise, compare each `fan.*` and `gpu_fan` over the range with `cpu_temp`, `gpu_temp` and load in `azor range`: the fan whose speed rose with the noise is the lead. Records before this version have only `system_fan`.
+
+### Disk health (SMART)
+- `disk_health` in `azor health` comes from `smartd`, which must run as root. Values: `smartd runs, no warnings this boot`; `warnings this boot: MODEL (sda), …` with an `ATTENTION: disk health (smartd) this boot: MODEL (sda) N warnings` line; `not enabled: …` (not installed or not running); `unknown: …` (the system journal is not readable). It counts smartd messages of warning level or worse since boot, by disk; Azor never reads their text further. To see what the warnings say, ask the user, then read `journalctl -b -u smartd -p warning` (the messages can hold disk serial numbers: do not repeat or share them).
+- A new disk in the warnings list is a `health disk_health` event. Pending or reallocated sectors, failed self-tests and a SMART failure point to a disk to back up and replace; a single temperature warning is less serious. Never call a disk healthy when `disk_health` is not enabled.
+
 ### Disks and filesystems
+- SATA disks have a temperature only with the `drivetemp` module (`azor docs`); NVMe disks have it always.
 - Disks are named by model, so history survives the kernel renumbering them at boot. Disks of the same model keep the kernel name.
 - "above own warning point" compares each disk with its own limit; negative is fine.
 - Btrfs `unavailable` means the kernel does not vouch for the error counters; it is not "no errors".
 
 ### Timers and backups
+- Columns: `scope` (system or user), `last`, `next`, `30 days` (only runs Azor saw while recording). `FAILED:` is a failed last run, `UNKNOWN: could not be read` means systemd did not answer, `unknown (not run since boot)` and `not run yet` mean no run to judge.
+- In `azor json timers`: `before: true` = "(saved earlier)", `stale: true` = last known, `result` `unavailable` = could not be read, `other run` = ran from another start; the `unknown` list names scopes that could not be read.
 - A timer's result belongs to one run. "success (saved earlier)" or "(last known)" is a result Azor saw before a reboot for that same run.
 - "UNKNOWN: ran before boot, result not saved" means Azor never saw that run finish. "UNKNOWN: the service last ran from another start" means the service ran later from another timer or by hand; its result does not tell about this timer's run.
 - `took` is the length of the last run; `-` when systemd no longer knows it (after a reboot) and Azor did not see the run end. "+N failed in older records": failures from records that did not keep successes, so the share is unknown.
@@ -82,7 +116,19 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 - `boot_time` shows the time until the system was usable (for example `graphical.target`) and, apart, the time until all startup jobs finished. A long second number is usually a job that started at boot, such as a backup catching up on a missed run, not a slow boot.
 - "REBOOT NEEDED" means the running kernel is no longer installed; it clears after a reboot.
 
+### Events
+- `ALERT X at V` starts an alert, `clear X after D, peak P` ends it. `ok … recovered` is a failed unit that is fine again. `timer X ran: ok` is a run with the same result as before, `timer X old -> new` a changed result, uppercase `TIMER` a failed run.
+- `change KEY: old -> new` is a setting or hardware fact from `Hardware and settings` that changed (kernel, monitor mode, `gpu_level`, CPU governor, `kernel_taint`, filesystem errors).
+- `kernel_taint` is the kernel's taint bitmask. A steady nonzero value is usually out-of-tree or unsigned modules (a GPU, VPN or sensor driver) and is normal; a change during a session that adds a warning (512), an oops (128), a soft lockup (16384) or a machine check (16) points to a kernel problem at that time.
+- `btrfs_errors` is `none`, `unavailable` or a list such as `write 3, corruption 1`; `ext4_errors` is the filesystem's error count since it was made.
+- `config GROUP: files` names the watched group (an app or a directory) and the files whose size or times changed.
+- `Journal errors (count per unit)` counts messages of priority `err` and worse per unit (`kernel` = kernel messages); `INCOMPLETE` or `unavailable` means the count is partial or missing.
+- The session line from the hook merges repeats: `(Nx)` means the same item changed N times in 24 h; the time is the latest, `old -> new` runs from the first value to the last. Starts, stops and alert ends are left out: read `azor events 24h` for the sequence.
+- In JSON, `t` is Unix time and `secs` a length. Kinds map to the text tags: `fact` = change, `package` = pkg, `unit` = FAILED/stop/ok, `su` = login shell; the rest keep their names.
+
 ### Snapshots, comparisons and recurring problems
+- `(10 s later)` on a follow-up snapshot is the planned delay; read the timestamps: a longer gap means the system stalled. Snapshot numbers count within the listed span and shift over time. `N of M snapshots` in `azor problems` covers 30 days and counts each alert's follow-up too.
+- `compare update` uses the newest package upgrade or kernel change, whatever its size, with up to 48 h on each side. Check `azor events` for which update it was, and use `azor compare FROM1 TO1 FROM2 TO2` to anchor on the one that matters. Each side states its window, the time with data and the idle time; idle columns show `-` with under 10 minutes of idle data; `(+N)`/`(-N)` marks an idle difference of at least 10% (and at least 0.5). `compare` has only `System fastest fan`: compare single fans with two `azor range` calls.
 - A snapshot measures processes and services over one second when an alert starts, and again 10 s later; at most one per minute (by default; `azor config` shows the `snapshot.*` settings in use). It shows who was busy then, not why.
 - `azor compare` gives averages for both periods, all time and idle only (CPU and GPU under 15%). Prefer the idle columns for temperatures and power: load hides changes. It says how much data stands behind each side; with less than an hour, treat differences as chance. A change after an update is a lead, not proof.
 - `azor problems` counts alerts (with median length and the program most often busiest in snapshots), failed timer runs, failed services, ends without a recorded shutdown, interruptions, and desktop restarts within 3 minutes after a resume. A service that fails is sorted when it fails: `stop … stopped on request, then exited with an error code` (its journal shows a stop job: a logout or a person stopped it), `stop … exited when its session ended` (no stop job, but the desktop or a login of the user ended, or the screen went to someone else, within 3 minutes before), otherwise `FAILED`; only `FAILED` ones are listed as failed services now. Older service failures at a recorded logout (the desktop's end, "login session N ended", or "daemon stopped: the user's session ended") or shutdown are left out and counted apart; a stop of Azor alone hides nothing; 3 or more failures in the same minute without one are listed together: a common cause, or a session end that was not recorded.

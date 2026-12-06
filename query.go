@@ -41,6 +41,12 @@ func describe(key string) metric {
 			return metric{key, "Disks", r[:i] + " " + r[i+1:], u}
 		}
 	}
+	if r, ok := strings.CutPrefix(key, "fan."); ok {
+		if !strings.Contains(strings.ToLower(r), "fan") {
+			r += " fan"
+		}
+		return metric{key, "System", r, "RPM"}
+	}
 	if r, ok := strings.CutPrefix(key, "fs."); ok {
 		return metric{key, "Filesystems", strings.TrimSuffix(r, ".used"), "% used"}
 	}
@@ -697,7 +703,7 @@ func cmdRange(w io.Writer, args []string) error {
 			}
 			var cols []string
 			for _, c := range []struct{ key, name, unit string }{{"cpu", "CPU", "%"}, {"cpu_temp", "", "C"}, {"gpu", "GPU", "%"},
-				{"gpu_temp", "", "C"}, {"gpu_power", "", "W"}, {"gpu_fan", "fan", "RPM"}, {"gpu_fan_pct", "fan", "%"}, {"mem", "RAM", "%"}} {
+				{"gpu_temp", "", "C"}, {"gpu_power", "", "W"}, {"gpu_fan", "GPU fan", "RPM"}, {"gpu_fan_pct", "GPU fan", "%"}, {"mem", "RAM", "%"}} {
 				if n := p.wt[c.key]; n > 0 {
 					mark := ""
 					if p.wide {
@@ -1025,7 +1031,9 @@ func cmdHardware(w io.Writer) error {
 	} else {
 		fmt.Fprintln(w, "GPU: none detected or disabled")
 	}
-	fmt.Fprintf(w, "Disk sensors: %d, system fan sensors: %d\nMetrics:\n", len(s.disks), len(s.fans))
+	fmt.Fprintf(w, "Disk temperature sensors: %d, system fan sensors: %d (%d turning)\n", len(s.disks), len(s.fans), s.spinning())
+	notEnabledLine(w, notEnabled(""))
+	fmt.Fprintln(w, "Metrics:")
 	alert := map[string]float64{}
 	for _, r := range makeRules(cfg, s.crit) {
 		alert[r.Key] = r.On

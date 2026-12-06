@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,7 +46,9 @@ type sensors struct {
 	diskCrit            map[string]float64
 	labels              map[string]string
 	labelsAt            time.Time
-	fans, freqFiles     []string
+	freqFiles           []string
+	fans                []fanIn
+	spun                map[string]bool // fan inputs seen turning; a header that never turns is not reported
 	rt                  *rates
 	lastGPU             time.Time
 	nvidia              *nvidiaReader
@@ -110,6 +114,9 @@ func firstOf(m map[string]string, names ...string) string {
 func (s *sensors) discover() {
 	s.src, s.div, s.crit = map[string]string{}, map[string]float64{}, map[string]float64{}
 	s.disks, s.diskCrit, s.fans, s.gpu = map[string]string{}, map[string]float64{}, nil, gpuDev{}
+	if s.spun == nil {
+		s.spun = map[string]bool{}
+	}
 	s.freqFiles = s.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
 	if s.cfg.on("gpu") && s.cfg.GPU != "off" {
 		s.pickGPU()
@@ -133,10 +140,10 @@ func (s *sensors) discover() {
 		case "amdgpu", "nouveau", "i915", "xe":
 			// GPU fans are reported separately
 		default:
-			m, _ := filepath.Glob(d + "/fan[0-9]*_input")
-			s.fans = append(s.fans, m...)
+			s.fans = append(s.fans, chipFans(d)...)
 		}
 	}
+	nameFans(s.fans)
 	if s.src["cpu_temp"] == "" {
 		for _, z := range s.glob("/sys/class/thermal/thermal_zone*") {
 			if t := readStr(z + "/type"); t == "x86_pkg_temp" || strings.HasPrefix(t, "cpu") {
@@ -373,13 +380,85 @@ func (s *sensors) read() map[string]float64 {
 		s.readBattery(m)
 	}
 	if on("fans") {
-		for _, f := range s.fans {
-			if v, ok := readNum(f); ok {
-				m["system_fan"] = max(m["system_fan"], v)
-			}
-		}
+		s.readFans(m)
 	}
 	return m
+}
+
+// fanIn is one fan input of a motherboard or other non-GPU sensor chip.
+type fanIn struct{ file, chip, name string }
+
+// chipFans lists the fan inputs of one hwmon chip. The chip name comes from
+// the driver and the fan name from its label, so nothing is assumed about a
+// particular board; an input without a label keeps its own name (fan2).
+func chipFans(hwmon string) (out []fanIn) {
+	chip := clean(readStr(hwmon + "/name"))
+	m, _ := filepath.Glob(hwmon + "/fan[0-9]*_input")
+	sort.Slice(m, func(a, b int) bool { return natLess(filepath.Base(m[a]), filepath.Base(m[b])) })
+	for _, f := range m {
+		base := strings.TrimSuffix(f, "_input")
+		n := strings.Join(strings.Fields(clean(readStr(base+"_label"))), " ")
+		n = strings.ReplaceAll(n, ".", " ")
+		if n == "" {
+			n = filepath.Base(base)
+		}
+		out = append(out, fanIn{file: f, chip: chip, name: n})
+	}
+	return
+}
+
+// nameFans adds the chip name when fans of several chips share a name.
+func nameFans(fans []fanIn) {
+	chips, seen, dup := map[string]bool{}, map[string]bool{}, false
+	for _, f := range fans {
+		chips[f.chip] = true
+		dup = dup || seen[f.name]
+		seen[f.name] = true
+	}
+	if len(chips) > 1 || dup {
+		for i := range fans {
+			fans[i].name = fans[i].chip + " " + fans[i].name
+		}
+	}
+}
+
+// natLess orders fan2 before fan10.
+func natLess(a, b string) bool {
+	na, nb := strings.TrimLeft(a, "abcdefghijklmnopqrstuvwxyz"), strings.TrimLeft(b, "abcdefghijklmnopqrstuvwxyz")
+	x, e1 := strconv.Atoi(strings.TrimSuffix(na, "_input"))
+	y, e2 := strconv.Atoi(strings.TrimSuffix(nb, "_input"))
+	if e1 == nil && e2 == nil && a[:len(a)-len(na)] == b[:len(b)-len(nb)] {
+		return x < y
+	}
+	return a < b
+}
+
+// readFans records every fan that has turned since Azor started, so a fan
+// that stops is seen at 0, and the fastest one as system_fan.
+func (s *sensors) readFans(m map[string]float64) {
+	for _, f := range s.fans {
+		v, ok := readNum(f.file)
+		if !ok {
+			continue
+		}
+		m["system_fan"] = max(m["system_fan"], v)
+		if v > 0 {
+			s.spun[f.file] = true
+		}
+		if s.spun[f.file] {
+			m["fan."+f.name] = v
+		}
+	}
+}
+
+// spinning counts the fan inputs that have turned.
+func (s *sensors) spinning() (n int) {
+	for _, f := range s.fans {
+		if s.spun[f.file] {
+			n++
+		}
+	}
+	return
 }
 
 type proc struct {
@@ -472,4 +551,52 @@ func round1(v float64) float64 {
 		return -round1(-v)
 	}
 	return float64(int64(v*10+0.5)) / 10
+}
+
+// notEnabled lists sources that this computer has but that stay off until
+// the user runs one root command (DOCS.md). Azor never runs it itself; the
+// list is there so that a missing source does not look like "no problem".
+func notEnabled(root string) (out []string) {
+	fans := false
+	for _, d := range globRoot(root, "/sys/class/hwmon/hwmon*") {
+		switch readStr(d + "/name") {
+		case "amdgpu", "nouveau", "i915", "xe", "nvidia":
+			continue
+		}
+		if m, _ := filepath.Glob(d + "/fan[0-9]*_input"); len(m) > 0 {
+			fans = true
+		}
+	}
+	// A laptop or a virtual machine may have no fan sensor at all; a desktop
+	// board has one behind a Super I/O chip whose driver is not loaded by default.
+	if !fans && readStr(root+"/sys/class/power_supply/BAT0/type") == "" && readStr(root+"/sys/class/power_supply/BAT1/type") == "" {
+		if v := readStr(root + "/sys/class/dmi/id/chassis_type"); v == "3" || v == "4" || v == "5" || v == "6" || v == "7" || v == "15" || v == "16" || v == "35" {
+			out = append(out, "motherboard fans: no sensor driver loaded")
+		}
+	}
+	n := 0
+	for _, d := range globRoot(root, "/sys/block/sd*/device") {
+		if strings.TrimSpace(readStr(d+"/vendor")) != "ATA" {
+			continue // USB and other bridges often give no temperature
+		}
+		if h, _ := filepath.Glob(d + "/hwmon/hwmon*"); len(h) == 0 {
+			n++
+		}
+	}
+	if n > 0 {
+		out = append(out, fmt.Sprintf("temperature of %d SATA disk(s): drivetemp module not loaded", n))
+	}
+	return
+}
+
+func globRoot(root, p string) []string {
+	m, _ := filepath.Glob(root + p)
+	return m
+}
+
+// notEnabledLine prints the list, or nothing when the list is empty.
+func notEnabledLine(w io.Writer, items []string) {
+	if len(items) > 0 {
+		fmt.Fprintf(w, "Not enabled (needs root once, see azor docs): %s\n", strings.Join(items, "; "))
+	}
 }

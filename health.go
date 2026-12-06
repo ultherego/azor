@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +38,7 @@ type health struct {
 	states  map[string]string
 	slowAt  time.Time
 	current map[string]string
+	smart   []diskWarn // the last disk_health reading, for its problem line
 }
 
 func newHealth(root string) *health {
@@ -210,6 +214,16 @@ func (h *health) list() []check {
 				return "the journal keeps under 1 day: older errors cannot be counted"
 			}
 			return ""
+		}},
+		{name: "disk_health", slow: true, state: h.diskHealth, problem: func(_ float64, s string) string {
+			if len(h.smart) == 0 || !strings.HasPrefix(s, "warnings") {
+				return ""
+			}
+			var l []string
+			for _, d := range h.smart {
+				l = append(l, fmt.Sprintf("%s %s", d.disk, plural(float64(d.n), "warning")))
+			}
+			return "disk health (smartd) this boot: " + strings.Join(l, ", ")
 		}},
 		{name: "power_profile", slow: true, state: powerProfile},
 		{name: "boot_time", slow: true, state: h.bootTime},
@@ -530,6 +544,7 @@ func cmdHealth(w io.Writer) error {
 	if len(no) > 0 {
 		fmt.Fprintln(w, "Not available here:", strings.Join(no, ", "))
 	}
+	notEnabledLine(w, h.notEnabled())
 	for _, p := range problems {
 		fmt.Fprintln(w, "ATTENTION:", clean(p))
 	}
@@ -586,4 +601,104 @@ func keptStep(d time.Duration) string {
 		return "7 to 30 days"
 	}
 	return "over 30 days"
+}
+
+// diskWarn is the number of smartd warnings for one disk.
+type diskWarn struct {
+	disk string
+	n    int
+}
+
+// The device name that starts a smartd message, such as "Device: /dev/sda [SAT], ...".
+// A path under /dev/disk/ does not match, as it may hold a serial number.
+var smartDev = regexp.MustCompile(`^Device: /dev/([a-z]+[0-9]*(?:n[0-9]+)?)[ ,]`)
+
+// smartWarnings counts smartd messages per disk from journalctl JSON lines.
+// Of each message only the device name is kept; the rest is dropped.
+func smartWarnings(in []byte, name func(dev string) string) (out []diskWarn) {
+	n := map[string]int{}
+	for _, l := range bytes.Split(in, []byte("\n")) {
+		var e struct{ MESSAGE any }
+		if json.Unmarshal(l, &e) != nil {
+			continue
+		}
+		msg, _ := e.MESSAGE.(string) // a binary message comes as a list of bytes
+		d := "unknown disk"
+		if m := smartDev.FindStringSubmatch(msg); m != nil {
+			d = name(m[1])
+		}
+		n[d]++
+	}
+	for d, c := range n {
+		out = append(out, diskWarn{d, c})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].disk < out[b].disk })
+	return
+}
+
+// diskModel names a kernel disk (sda, nvme0, nvme0n1) by its model and keeps
+// the kernel name next to it; no serial number is read.
+func diskModel(root, dev string) string {
+	m := readStr(root + "/sys/block/" + dev + "/device/model")
+	if m == "" {
+		m = readStr(root + "/sys/class/nvme/" + dev + "/model")
+	}
+	if m = strings.Join(strings.Fields(clean(m)), " "); m == "" {
+		return dev
+	}
+	return m + " (" + dev + ")"
+}
+
+// diskHealth reads the warnings of smartd, which checks the health (SMART)
+// of disks as root. Azor never starts it: it only says whether it runs.
+func (h *health) diskHealth() (string, bool) {
+	h.smart = nil
+	if h.root != "" {
+		return "", false
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return "", false
+	}
+	unit := ""
+	for _, u := range []string{"smartd.service", "smartmontools.service"} {
+		out, _ := command("systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "--value", u)
+		f := strings.Fields(out)
+		if len(f) == 2 && f[0] == "loaded" {
+			if f[1] != "active" {
+				return "not enabled: smartd is installed but not running (see azor docs)", true
+			}
+			unit = u
+			break
+		}
+	}
+	if unit == "" {
+		return "not enabled: smartd (smartmontools) is not installed (see azor docs)", true
+	}
+	if a, ok := h.journalAccess(); ok && a != "readable" {
+		return "unknown: smartd runs, but its messages are in the system journal, which is not readable", true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "journalctl", "-q", "--no-pager", "-b", "-u", unit, "-p", "warning", "-o", "json", "--output-fields=MESSAGE").Output()
+	if err != nil {
+		return "", false
+	}
+	h.smart = smartWarnings(out, func(d string) string { return diskModel("", d) })
+	if len(h.smart) == 0 {
+		return "smartd runs, no warnings this boot", true
+	}
+	var d []string
+	for _, w := range h.smart {
+		d = append(d, w.disk)
+	}
+	return "warnings this boot: " + strings.Join(d, ", "), true
+}
+
+// notEnabled adds smartd to the sources that need a root command.
+func (h *health) notEnabled() []string {
+	ne := notEnabled(h.root)
+	if strings.HasPrefix(h.current["disk_health"], "not enabled") {
+		ne = append(ne, "disk health: smartd not running")
+	}
+	return ne
 }

@@ -151,7 +151,7 @@ func cmdJSON(w io.Writer, args []string) error {
 				missing = append(missing, c.name)
 			}
 		}
-		return jsonOut(w, "health", map[string]any{"checks": checks, "not_available": missing, "problems": problems})
+		return jsonOut(w, "health", map[string]any{"checks": checks, "not_available": missing, "not_enabled": h.notEnabled(), "problems": problems})
 	}
 	return fmt.Errorf("unknown view %q", what)
 }

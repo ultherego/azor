@@ -13,6 +13,9 @@ import (
 //go:embed claude/azor/SKILL.md
 var skillText []byte
 
+//go:embed DOCS.md
+var docsText []byte
+
 // skillDir is where Claude Code looks for this skill. CLAUDE_CONFIG_DIR moves
 // Claude Code's whole configuration, so it is followed too.
 func skillDir() string {

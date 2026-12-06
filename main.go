@@ -28,6 +28,7 @@ Usage:
   azor json now|events|snapshots|timers|health  the same as JSON, for programs
   azor export [SPAN]        raw records as JSON lines (review before sharing)
   azor health               detected health checks and problems
+  azor docs                 optional sources: what to install or enable as root
   azor timers               scheduled jobs and their last result
   azor init                 create ~/.config/azor/azor.conf
   azor install-skill        put the Claude Code skill in ~/.claude/skills/azor
@@ -108,6 +109,8 @@ func main() {
 		err = cmdConfig(os.Stdout)
 	case "daemon":
 		err = runDaemon()
+	case "docs":
+		_, err = os.Stdout.Write(docsText)
 	case "notify":
 		err = cmdNotify(os.Stdout, args)
 	case "help", "-h", "--help":

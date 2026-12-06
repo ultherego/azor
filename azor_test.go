@@ -2326,3 +2326,100 @@ func TestServiceStoppedAtLogoutIsNotAFailure(t *testing.T) {
 		}
 	}
 }
+
+// Fan names come from the chip and its labels, never from a known board.
+func TestFansByName(t *testing.T) {
+	r := t.TempDir()
+	put(t, r, map[string]string{
+		"sys/class/hwmon/hwmon4/name": "superio", "sys/class/hwmon/hwmon4/fan1_input": "800", "sys/class/hwmon/hwmon4/fan10_input": "0",
+		"sys/class/hwmon/hwmon4/fan2_input": "3000", "sys/class/hwmon/hwmon4/fan2_label": "Pump.Head", "sys/class/hwmon/hwmon4/fan3_input": "0",
+		"sys/class/hwmon/hwmon6/name": "amdgpu", "sys/class/hwmon/hwmon6/fan1_input": "1500",
+	})
+	s := newSensors(defaults(), r)
+	m := s.read()
+	if m["fan.fan1"] != 800 || m["fan.Pump Head"] != 3000 || m["system_fan"] != 3000 || s.spinning() != 2 {
+		t.Fatal(m)
+	}
+	if _, ok := m["fan.fan3"]; ok {
+		t.Error("a header that never turned was reported")
+	}
+	if names := []string{s.fans[0].name, s.fans[1].name, s.fans[3].name}; names[0] != "fan1" || names[2] != "fan10" {
+		t.Error("not in natural order:", names)
+	}
+	put(t, r, map[string]string{"sys/class/hwmon/hwmon4/fan1_input": "0"})
+	if v, ok := s.read()["fan.fan1"]; !ok || v != 0 {
+		t.Error("a fan that stopped is not seen at 0")
+	}
+	if l, u := label("fan.fan1"); l != "System fan1" || u != "RPM" {
+		t.Error(l, u)
+	}
+	if l, _ := label("fan.Pump Head"); l != "System Pump Head fan" {
+		t.Error(l)
+	}
+	// A second chip with fans: every name carries its chip.
+	put(t, r, map[string]string{"sys/class/hwmon/hwmon8/name": "ec", "sys/class/hwmon/hwmon8/fan1_input": "2000"})
+	s = newSensors(defaults(), r)
+	if m := s.read(); m["fan.superio fan1"] != 0 || m["fan.ec fan1"] != 2000 {
+		t.Fatal(m)
+	}
+}
+
+func TestNotEnabled(t *testing.T) {
+	r := t.TempDir()
+	put(t, r, map[string]string{
+		"sys/class/dmi/id/chassis_type": "3",
+		"sys/class/hwmon/hwmon1/name":   "amdgpu", "sys/class/hwmon/hwmon1/fan1_input": "1200",
+		"sys/block/sda/device/vendor": "ATA     ", "sys/block/sdb/device/vendor": "ATA", "sys/block/sdb/device/hwmon/hwmon3/temp1_input": "30000",
+		"sys/block/sdc/device/vendor": "Generic",
+	})
+	got := strings.Join(notEnabled(r), "|")
+	if !strings.Contains(got, "motherboard fans") || !strings.Contains(got, "1 SATA disk(s): drivetemp") {
+		t.Fatal(got)
+	}
+	put(t, r, map[string]string{"sys/class/hwmon/hwmon2/name": "superio", "sys/class/hwmon/hwmon2/fan1_input": "0", "sys/block/sda/device/hwmon/hwmon4/temp1_input": "30000"})
+	if got := notEnabled(r); len(got) != 0 {
+		t.Fatal(got)
+	}
+	// A laptop without a fan sensor is not asked to load a driver.
+	l := t.TempDir()
+	put(t, l, map[string]string{"sys/class/dmi/id/chassis_type": "10", "sys/class/power_supply/BAT0/type": "Battery"})
+	if got := notEnabled(l); len(got) != 0 {
+		t.Fatal(got)
+	}
+	var b strings.Builder
+	notEnabledLine(&b, nil)
+	if b.Len() != 0 {
+		t.Error("empty list printed")
+	}
+}
+
+func TestSmartWarnings(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, map[string]string{"sys/block/sdq/device/model": "  Invented  HDD 9 ", "sys/class/nvme/nvme5/model": "Made Up SSD"})
+	in := `{"MESSAGE":"Device: /dev/sdq [SAT], 8 Currently unreadable (pending) sectors"}
+{"MESSAGE":"Device: /dev/sdq [SAT], 8 Offline uncorrectable sectors"}
+{"MESSAGE":"Device: /dev/nvme5, Critical Warning (0x04): Reliability"}
+{"MESSAGE":"Device: /dev/disk/by-id/ata-Invented_HDD_SERIAL123 [SAT], failed to read SMART Attribute Data"}
+{"MESSAGE":[1,2,3]}
+not json`
+	got := smartWarnings([]byte(in), func(d string) string { return diskModel(root, d) })
+	want := []diskWarn{{"Invented HDD 9 (sdq)", 2}, {"Made Up SSD (nvme5)", 1}, {"unknown disk", 2}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatal(got)
+	}
+	if strings.Contains(fmt.Sprint(got), "SERIAL") {
+		t.Fatal("a serial number was kept")
+	}
+	if diskModel(root, "sdz") != "sdz" {
+		t.Error("unknown disk not named by the kernel")
+	}
+	h := &health{smart: got}
+	for _, c := range h.list() {
+		if c.name == "disk_health" {
+			p := c.problem(0, "warnings this boot: x")
+			if !strings.Contains(p, "Invented HDD 9 (sdq) 2 warnings") || c.problem(0, "smartd runs, no warnings this boot") != "" {
+				t.Error(p)
+			}
+		}
+	}
+}
