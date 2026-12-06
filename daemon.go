@@ -189,7 +189,10 @@ func factModules(c Config) string {
 func runDaemon() error {
 	syscall.Umask(0o077)
 	debug.SetGCPercent(25) // little garbage; memory matters more than CPU here
-	debug.SetMemoryLimit(12 << 20)
+	// 12 MB left the heap under 1 MB of room past the runtime overhead,
+	// so after the first configuration scan the collector ran every few
+	// hundred kB and doubled the CPU use.
+	debug.SetMemoryLimit(16 << 20)
 	cfg, warn := loadConfig()
 	for _, w := range warn {
 		fmt.Fprintln(os.Stderr, "azor: config:", w)
