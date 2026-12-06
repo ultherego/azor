@@ -17,7 +17,7 @@ import (
 
 // moduleNames lists everything Azor can collect. All are on by default.
 var moduleNames = []string{"cpu", "memory", "gpu", "disks", "network", "fans", "battery", "pressure",
-	"processes", "services", "timers", "filesystem", "health", "desktop", "snapshots", "devices", "facts", "files", "journal", "packages"}
+	"processes", "programs", "services", "timers", "filesystem", "health", "desktop", "snapshots", "devices", "facts", "files", "journal", "packages"}
 
 // rates turns growing counters into values per second.
 type rates struct {
@@ -224,6 +224,69 @@ func (s *sensors) facts() map[string]string {
 		s.fsFacts(put)
 	}
 	return out
+}
+
+// quickFacts are settings that tools switch while programs run (a game mode,
+// a GPU tuning tool), read every sample so that a change has its time to the
+// second. Each is one small file that wakes nothing: the GPU level is read
+// only from a card that is awake and is not a secondary card allowed to
+// sleep (reading it would keep that card awake). Settings that cost a
+// firmware call or a read on another CPU stay with the full read.
+func (s *sensors) quickFacts(put func(k, v string)) {
+	c := s.root + "/sys/devices/system/cpu/"
+	put("cpu_governor", readStr(c+"cpu0/cpufreq/scaling_governor"))
+	for _, f := range []string{"cpufreq/boost", "cpu0/cpufreq/boost"} {
+		if v := readStr(c + f); v != "" {
+			put("cpu_boost", v)
+			break
+		}
+	}
+	if g := s.gpu.dir; g != "" && !s.gpuAsleep() && (readStr(g+"/boot_vga") != "0" || readStr(g+"/power/control") != "auto") {
+		put("gpu_level", readStr(g+"/power_dpm_force_performance_level"))
+	}
+}
+
+// mergeQuick puts quick readings into the current facts. A setting counts
+// only if the full read has it too; display modes are taken whole when the
+// compositor answered. The map is copied on a change, never changed in place,
+// because the previous one is the baseline for change events.
+func mergeQuick(cur, fresh, outs map[string]string, outsOK bool) (map[string]string, bool) {
+	var next map[string]string
+	set := func(k, v string) {
+		if cur[k] == v {
+			return
+		}
+		if next == nil {
+			next = make(map[string]string, len(cur)+1)
+			for a, b := range cur {
+				next[a] = b
+			}
+		}
+		if v == "" {
+			delete(next, k)
+		} else {
+			next[k] = v
+		}
+	}
+	for k, v := range fresh {
+		if _, known := cur[k]; known && v != "" {
+			set(k, v)
+		}
+	}
+	if outsOK {
+		for k := range cur {
+			if strings.HasPrefix(k, "output ") {
+				set(k, outs[k])
+			}
+		}
+		for k, v := range outs {
+			set(k, v)
+		}
+	}
+	if next == nil {
+		return cur, false
+	}
+	return next, true
 }
 
 // failedUnits lists failed system and user services by name.

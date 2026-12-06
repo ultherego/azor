@@ -280,8 +280,24 @@ func runDaemon() error {
 	s, ps, a := newSensors(cfg, ""), &procScan{}, newAgg()
 	al := alerts{makeRules(cfg, s.crit), map[string]*alert{}}
 	pac, svc, sys, conf := newPacTail("/var/log/pacman.log"), &svcScan{}, &svcScan{}, newConfigScan()
+	var progs *programs
+	if cfg.on("processes") && cfg.on("programs") {
+		knownUntil := now.Unix() // the first start: what runs already is not news
+		if known {
+			knownUntil = 0 // a new boot: everything running started after the last run
+			if prev.Boot == cur.Boot {
+				knownUntil = max(prev.Last, last) // an earlier run saw what started before this
+			}
+		}
+		progs = newPrograms("", cfg.WatchProcs, knownUntil)
+	}
 	if cfg.on("processes") {
 		_, _, st.Watch = ps.top(0, cfg.TopN, cfg.WatchProcs)
+		if progs != nil {
+			for _, e := range progs.update(now.Unix(), ps.procs) {
+				store(e)
+			}
+		}
 	}
 	lastFlush, lastProc, lastTick, day := now, now, now, now.YearDay()
 	spaceAt := now
@@ -560,6 +576,30 @@ func runDaemon() error {
 	if seen["fact"]["facts_version"] != factsVersion || seen["fact"]["facts_modules"] != factModules(cfg) {
 		delete(seen, "fact")
 	}
+	// quick reads display modes and a few settings every sample (see
+	// quickFacts), so that their change is recorded within seconds, not at
+	// the next full read.
+	quick := func(t time.Time) {
+		if st.Facts == nil {
+			return
+		}
+		fresh := map[string]string{}
+		if cfg.on("facts") {
+			s.quickFacts(func(k, v string) { fresh[k] = v })
+		}
+		var outs map[string]string
+		outsOK := false
+		if dt != nil {
+			outs, outsOK = dt.quickOutputs(t)
+		}
+		if next, changed := mergeQuick(st.Facts, fresh, outs, outsOK); changed {
+			st.Facts = next
+			change("fact", next, t)
+			if cfg.on("facts") {
+				saveFacts(dir, next) // the baseline for the next start
+			}
+		}
+	}
 	slow(now)
 	devices(now)
 	sessions(now)
@@ -590,6 +630,11 @@ func runDaemon() error {
 		}
 		devices(now)
 		sessions(now)
+		if progs != nil {
+			for _, e := range progs.alive(now.Unix()) {
+				store(e)
+			}
+		}
 		if d := now.Sub(lastTick.Round(0)); d > gapAfter || slept > 0 {
 			if slept == 0 || d-slept > gapAfter { // a pause the suspend does not explain
 				store(Record{T: now.Unix(), Type: "event", Kind: "gap", Key: "paused", Secs: int64((d - slept).Seconds())})
@@ -604,6 +649,7 @@ func runDaemon() error {
 			continue
 		}
 		lastTick = now
+		quick(now)
 		a.add(s.read())
 		if now.Sub(lastFlush.Round(0)) < cfg.Interval-cfg.Sample/2 {
 			continue
@@ -639,6 +685,11 @@ func runDaemon() error {
 			lastProc = now
 			if cfg.on("processes") {
 				st.CPU, st.Mem, st.Watch = ps.top(d.Seconds(), cfg.TopN, cfg.WatchProcs)
+				if progs != nil {
+					for _, e := range progs.update(now.Unix(), ps.procs) {
+						store(e)
+					}
+				}
 				all := svc.scan(userCgroup(), d.Seconds())
 				svcNames = nil
 				for _, p := range all {

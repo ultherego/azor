@@ -12,7 +12,7 @@ From commit `7bf65bc` on, every commit on `main` is signed with the maintainer's
 
 - **No root, no network.** The daemon runs as your user, in a systemd sandbox that allows only local (Unix) sockets and a read-only view of the system.
 - **No secrets are read.** Places that commonly hold keys, passwords or tokens are blocked twice: by a hard list in the code (`forbidden.go`), which also applies to your own `watch.files`, and by `InaccessiblePaths` in the unit. Files are never opened: changes are seen from size, times and inode.
-- **No contents.** History holds numbers, names of programs, units, devices and configuration files, and events. No command lines, window titles, clipboard, screen contents or log messages. The one log Azor reads is `smartd`'s, for disk health: of each warning it keeps only the device name, never a serial number.
+- **No contents.** History holds numbers, names of programs, units, devices and configuration files, and events. No command lines, window titles, clipboard, screen contents or log messages. Azor also records when your larger programs start and end (name and times only; `modules = all, -programs` turns it off). The one log Azor reads is `smartd`'s, for disk health: of each warning it keeps only the device name, never a serial number.
 - **Untrusted names.** Names chosen by other programs are cleaned of control and invisible characters when stored and shown. The hook line for Claude keeps only plain characters, cuts names short and says that names are data.
 - **History stays local** in `~/.local/state/azor`, readable only by you. What the hook or a command prints goes into a Claude conversation.
 

@@ -206,6 +206,7 @@ func members() map[string]bool {
 }
 
 type desktop struct {
+	quickFail time.Time // the last failed quick read of display modes
 	uid       int
 	runtime   string
 	user      string // control group of the user manager
@@ -436,20 +437,8 @@ func (d *desktop) facts(now time.Time, put func(k, v string)) {
 	key := conn + "|" + d.main.socket + "|" + d.main.owner.Start
 	if d.main.socket != "" && (key != d.probeKey || now.Sub(d.probed) >= 5*time.Minute) {
 		d.probeKey, d.probed, d.outs = key, now, map[string]string{}
-		outs, err := readOutputs(d.main.socket, uint32(d.uid))
-		for i, o := range outs {
-			if err != nil {
-				break
-			}
-			n := o.Name
-			if n == "" {
-				n = strconv.Itoa(i + 1)
-			}
-			v := fmt.Sprintf("%dx%d", o.W, o.H)
-			if o.MHz > 0 {
-				v += fmt.Sprintf(" %.2f Hz", float64(o.MHz)/1000)
-			}
-			d.outs["output "+n] = v
+		if outs, err := readOutputs(d.main.socket, uint32(d.uid)); err == nil {
+			d.outs = outputFacts(outs)
 		}
 	}
 	if d.main.socket == "" {
@@ -566,4 +555,39 @@ func cmdDesktop(w io.Writer) error {
 		fmt.Fprintf(w, "  %-28s CPU %4.0f%%  RAM %6.0f MB\n", clean(p.Name), p.CPU, p.MB)
 	}
 	return nil
+}
+
+// outputFacts names each display mode as a fact: "output DP-1" = "WxH R Hz".
+func outputFacts(outs []output) map[string]string {
+	m := map[string]string{}
+	for i, o := range outs {
+		n := o.Name
+		if n == "" {
+			n = strconv.Itoa(i + 1)
+		}
+		v := fmt.Sprintf("%dx%d", o.W, o.H)
+		if o.MHz > 0 {
+			v += fmt.Sprintf(" %.2f Hz", float64(o.MHz)/1000)
+		}
+		m["output "+n] = v
+	}
+	return m
+}
+
+// quickOutputs reads the display modes every sample, so that a mode change
+// has its time to the second (one short connection to the compositor; well
+// under a millisecond of CPU). After an error it stays quiet for a minute and
+// the full read every few minutes goes on as before; an error is never a
+// change.
+func (d *desktop) quickOutputs(now time.Time) (map[string]string, bool) {
+	if d.main.socket == "" || now.Sub(d.quickFail) < time.Minute {
+		return nil, false
+	}
+	outs, err := readOutputs(d.main.socket, uint32(d.uid))
+	if err != nil {
+		d.quickFail = now
+		return nil, false
+	}
+	d.outs, d.probed = outputFacts(outs), now
+	return d.outs, true
 }

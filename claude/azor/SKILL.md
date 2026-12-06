@@ -15,6 +15,7 @@ Azor is a small daemon that records the computer's state every few seconds, also
 | a time range | `azor range 12:00 15:00`, `azor range "2026-01-31 22:00" now`, `azor range 6h` |
 | highest values | `azor peaks 24h` |
 | alerts, gaps, changes | `azor events 24h` |
+| what started or ended at some time (larger programs) | `azor events 6h` (`prog` lines) |
 | problems now: reboot needed, out-of-memory kills, device errors, `.pacnew`, boot time | `azor health` |
 | desktop: display server, monitors and modes, versions, what its parts use | `azor desktop` |
 | backups and other timers, with runs and failures over 30 days | `azor timers` |
@@ -43,7 +44,12 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 4. Look at processes and services in the range: which ones peaked, and when.
 5. Separate what was measured from what you conclude. Give times and numbers. A coincidence in time is not proof of a cause; say so.
 6. For fans, noise or disks, first check that the source is on: the `Not enabled` line of `azor health` names every missing source (`azor hardware` shows fans and SATA temperatures, not smartd). Then say what cannot be answered, show the commands from `azor docs` for that source, including installing its package when it is missing (`smartd … is not installed`, no `sensors-detect`), and ask the user to run them in a separate terminal (they need sudo; never run them yourself), followed by `systemctl --user restart azor`. Do not guess from the sensors that remain.
-7. Before reading log messages or configuration files, ask the user: they may hold private data. Keep `journalctl` to the unit and the range you found.
+7. For why a setting changed (monitor mode or refresh rate, `gpu_level`, CPU governor or EPP, power profile) or whether that was right:
+   - find each `change` of it in `azor events`, and what happened within a minute before: `prog` started or ended, `config`, `desktop`, `sleep`, `BOOT`, `usb`, a connector, `pkg`, `login`. Say what coincided, with the seconds in between.
+   - read several days (`azor events 7d`, filtered with `grep` for the setting and `prog`) for the pattern: does it change each time the same program starts, and change back when it ends? Name the exceptions: a change with nothing near it, a setting that did not change back, a much longer delay than usual.
+   - Azor records what changed and when, not who changed it: a script or tool that switches the mode through the compositor, or writes the setting, leaves no trace of its own. Say so.
+   - do not decide on your own whether it is right, and do not assume a setup from elsewhere. Give the user the pattern and the exceptions and ask whether it is intended (a game mode, a script, a tuning tool, their own settings). Then judge each occurrence against the rule they give, and do not ask again.
+8. Before reading log messages or configuration files, ask the user: they may hold private data. Keep `journalctl` to the unit and the range you found.
 
 ## Reading the output
 
@@ -75,7 +81,7 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 ### CPU, memory, GPU
 - In `azor range`, `Service X: RAM A -> B MB` is the first and the last reading in the range; after `peak` come the highest CPU, cache, VRAM, `disk N MB/s` (read and write together) and `waits for` values. `Service system X` is a system unit.
 - System-wide `Pressure CPU/memory/I/O stall %` is the share of the last 10 s in which at least one task waited for that resource; `blocked on I/O` is the number of tasks stuck waiting for disks. Sustained memory or I/O stall explains stutter better than load.
-- `gpu_level` (amdgpu performance level): `manual` usually means a GPU tuning tool applied its own clocks or fan curve, `auto` that the driver decides; repeated changes follow that tool, not a fault.
+- `gpu_level` (amdgpu performance level): `manual` usually means a GPU tuning tool applied its own clocks or fan curve, `auto` that the driver decides. Repeated changes usually come from such a tool switching profiles; find what triggered them (step 7) instead of calling them normal or a fault.
 - Process and service CPU is relative to one thread: 100% = one full thread, so a busy game can show 300%.
 - Service RAM is the memory of the programs. Caches are shown apart as "+N MB cache": copies of files read or written, and the kernel's records of files and folders walked (an indexer or a snapshot tool can collect gigabytes of these). The kernel drops them when memory is needed: a large cache is not a leak. Records before 2026-11-26 count all of it as program memory, and those before 2026-11-28 count the file records; `azor range` compares only records measured the same way.
 - Summed RAM of same-named processes counts shared memory more than once.
@@ -118,13 +124,15 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 
 ### Events
 - `ALERT X at V` starts an alert, `clear X after D, peak P` ends it. `ok … recovered` is a failed unit that is fine again. `timer X ran: ok` is a run with the same result as before, `timer X old -> new` a changed result, uppercase `TIMER` a failed run.
+- `prog NAME started` / `prog NAME ended after D`: one large process of the user started or ended: it used at least half a thread over a minute, or 1 GB of memory (3% of the RAM on a large machine). Each process counts alone: a game is one large process, while a browser or an editor is many middle-sized ones and usually does not appear; two large processes of one name are two lines. A name in `watch.processes` is followed as a whole instead, from its first process to its last, whatever their size or owner. The start time comes from the kernel and is exact, although Azor notices it up to a minute later (a process that grew large only later is listed from its start): events are listed in the order they happened. The end is noticed within a sample. NAME is the process name (at most 15 characters); an interpreter shows as `python3` or `java`. An `ended` without a `started` means it began before Azor recorded. `modules = all, -programs` turns this off. These events are not in the session line.
+- Monitor modes, `gpu_level`, the CPU governor and boost are read every sample (2 s), so their `change` has its time within seconds (`gpu_level` of a secondary card that may sleep: every minute). Other settings are read every minute; records from versions before this one have monitor modes only every 5 minutes.
 - `change KEY: old -> new` is a setting or hardware fact from `Hardware and settings` that changed (kernel, monitor mode, `gpu_level`, CPU governor, `kernel_taint`, filesystem errors).
 - `kernel_taint` is the kernel's taint bitmask. A steady nonzero value is usually out-of-tree or unsigned modules (a GPU, VPN or sensor driver) and is normal; a change during a session that adds a warning (512), an oops (128), a soft lockup (16384) or a machine check (16) points to a kernel problem at that time.
 - `btrfs_errors` is `none`, `unavailable` or a list such as `write 3, corruption 1`; `ext4_errors` is the filesystem's error count since it was made.
 - `config GROUP: files` names the watched group (an app or a directory) and the files whose size or times changed.
 - `Journal errors (count per unit)` counts messages of priority `err` and worse per unit (`kernel` = kernel messages); `INCOMPLETE` or `unavailable` means the count is partial or missing.
 - The session line from the hook merges repeats: `(Nx)` means the same item changed N times in 24 h; the time is the latest, `old -> new` runs from the first value to the last. Starts, stops and alert ends are left out: read `azor events 24h` for the sequence.
-- In JSON, `t` is Unix time and `secs` a length. Kinds map to the text tags: `fact` = change, `package` = pkg, `unit` = FAILED/stop/ok, `su` = login shell; the rest keep their names.
+- In JSON, `t` is Unix time and `secs` a length. Kinds map to the text tags: `fact` = change, `package` = pkg, `unit` = FAILED/stop/ok, `su` = login shell, `program` = prog (`t` is when Azor noticed it, `val` the start time, `secs` how long it ran); the rest keep their names. JSON events are in the order they were written; sort a `program` start by `val`.
 
 ### Snapshots, comparisons and recurring problems
 - `(10 s later)` on a follow-up snapshot is the planned delay; read the timestamps: a longer gap means the system stalled. Snapshot numbers count within the listed span and shift over time. `N of M snapshots` in `azor problems` covers 30 days and counts each alert's follow-up too.

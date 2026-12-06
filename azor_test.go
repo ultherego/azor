@@ -2423,3 +2423,154 @@ not json`
 		}
 	}
 }
+
+// statLine is a /proc/PID/stat line with the fields Azor reads.
+func statLine(pid int, name string, utime, start uint64, rssPages int) string {
+	return fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 %d 0 0 0 20 0 1 0 %d 1000 %d 0", pid, name, utime, start, rssPages)
+}
+
+func TestPrograms(t *testing.T) {
+	r := t.TempDir()
+	gb := (1 << 30) / os.Getpagesize()
+	proc := func(pid int, name string, utime, start uint64, rss int) {
+		put(t, r, map[string]string{fmt.Sprintf("proc/%d/stat", pid): statLine(pid, name, utime, start, rss)})
+	}
+	gone := func(pid int) { os.RemoveAll(filepath.Join(r, "proc", fmt.Sprint(pid))) }
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 1000", "proc/meminfo": "MemTotal: 16000000 kB"})
+	proc(101, "game", 0, 5000, 2*gb) // started at 1000 + 50 s
+	proc(102, "small", 0, 6000, 100)
+	proc(103, "editor", 0, 7000, 100)
+	proc(104, "tool", 0, 8000, 10) // watched: counts whatever its size
+	proc(105, "kworker", 0, 100, 0)
+	line := func(es []Record) string {
+		var s []string
+		for _, e := range es {
+			s = append(s, fmt.Sprintf("%s %s %.0f %d", e.Key, e.New, e.Val, e.Secs))
+		}
+		return strings.Join(s, "|")
+	}
+	ps, g := &procScan{root: r}, newPrograms(r, []string{"tool"}, 0)
+	ps.top(0, 5, nil)
+	if got := line(g.update(2000, ps.procs)); got != "game started 1050 0|tool started 1080 0" {
+		t.Fatal(got)
+	}
+	proc(103, "editor", 6000, 7000, 100) // a full thread for the minute
+	ps.top(60, 5, nil)
+	if got := line(g.update(2060, ps.procs)); got != "editor started 1070 0" {
+		t.Fatal("busy program:", got)
+	}
+	if got := line(g.alive(2061)); got != "" {
+		t.Fatal("ended while running:", got)
+	}
+	gone(101)
+	if got := line(g.alive(2062)); got != "game ended 1050 1012" {
+		t.Fatal(got)
+	}
+	proc(103, "editor", 6000, 7000, 0) // a zombie does not run
+	if got := line(g.alive(2064)); got != "editor ended 1070 994" {
+		t.Fatal(got)
+	}
+	gone(104) // a watched name whose process was replaced by a new one: still running
+	proc(107, "tool", 0, 9000, 10)
+	if got := line(g.alive(2066)); got != "" {
+		t.Fatal("replaced process ended a watched name:", got)
+	}
+	gone(107)
+	if got := line(g.alive(2068)); got != "tool ended 1080 988" {
+		t.Fatal(got)
+	}
+	// A restart of Azor: what started before its last record is not new,
+	// but its end is. A large process is reported with its own start, not
+	// that of an older small process of the same name.
+	gone(103)
+	proc(101, "game", 0, 60000, 2*gb)    // the same pid again, another process: 1600
+	proc(108, "tool", 0, 7000, 10)       // 1070, before the last record
+	proc(110, "python3", 0, 90000, 2*gb) // 1900
+	proc(111, "python3", 0, 500, 100)    // 1005, small
+	g2 := newPrograms(r, []string{"tool"}, 1500)
+	ps.top(0, 5, nil)
+	if got := line(g2.update(2100, ps.procs)); got != "game started 1600 0|python3 started 1900 0" {
+		t.Fatal(got)
+	}
+	gone(108)
+	ps.top(60, 5, nil)
+	if got := line(g2.update(2160, ps.procs)); got != "tool ended 1070 1090" {
+		t.Fatal("a scan without the program ends it:", got)
+	}
+}
+
+func TestMergeQuick(t *testing.T) {
+	cur := map[string]string{"gpu_level": "auto", "output DP-1": "2560x1440 144.00 Hz", "output DP-2": "1920x1080 60.00 Hz", "kernel": "1.0"}
+	if next, ch := mergeQuick(cur, map[string]string{"gpu_level": "auto", "cpu_governor": "powersave"}, nil, false); ch || len(next) != 4 {
+		t.Fatal("no change, or a setting the full read does not have, made a change:", next)
+	}
+	next, ch := mergeQuick(cur, map[string]string{"gpu_level": "manual"}, map[string]string{"output DP-1": "2560x1440 60.00 Hz", "output HDMI-A-1": "1920x1080 60.00 Hz"}, true)
+	want := map[string]string{"gpu_level": "manual", "output DP-1": "2560x1440 60.00 Hz", "output HDMI-A-1": "1920x1080 60.00 Hz", "kernel": "1.0"}
+	if !ch || fmt.Sprint(next) != fmt.Sprint(want) {
+		t.Fatal(next)
+	}
+	if cur["gpu_level"] != "auto" || cur["output DP-2"] == "" {
+		t.Fatal("the baseline was changed in place:", cur)
+	}
+	if next, ch := mergeQuick(cur, nil, nil, false); ch || next["output DP-1"] != cur["output DP-1"] {
+		t.Fatal("a failed read of the modes changed them")
+	}
+}
+
+func TestQuickFacts(t *testing.T) {
+	r := t.TempDir()
+	d := "sys/class/drm/card1/device/"
+	put(t, r, map[string]string{
+		"sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": "powersave", "sys/devices/system/cpu/cpufreq/boost": "1",
+		d + "vendor": "0x1002", d + "mem_info_vram_total": "1000", d + "gpu_busy_percent": "5",
+		d + "power_dpm_force_performance_level": "manual", d + "boot_vga": "1",
+	})
+	s := newSensors(defaults(), r)
+	read := func() map[string]string {
+		m := map[string]string{}
+		s.quickFacts(func(k, v string) {
+			if v != "" {
+				m[k] = v
+			}
+		})
+		return m
+	}
+	if got := read(); got["gpu_level"] != "manual" || got["cpu_governor"] != "powersave" || got["cpu_boost"] != "1" {
+		t.Fatal(got)
+	}
+	put(t, r, map[string]string{d + "boot_vga": "0", d + "power/control": "auto"})
+	if _, ok := read()["gpu_level"]; ok {
+		t.Error("a secondary card that may sleep is read every sample")
+	}
+	put(t, r, map[string]string{d + "boot_vga": "1", d + "power/runtime_status": "suspended"})
+	if _, ok := read()["gpu_level"]; ok {
+		t.Error("a sleeping card is read")
+	}
+}
+
+func TestProgramEventsInOrder(t *testing.T) {
+	es := []Record{
+		{T: 1012, Type: "event", Kind: "fact", Key: "output DP-1", Old: "a", New: "b"},
+		{T: 1060, Type: "event", Kind: "program", Key: "game", New: "started", Val: 1005},
+		{T: 2000, Type: "event", Kind: "program", Key: "game", New: "ended", Val: 1005, Secs: 995},
+	}
+	sortEvents(es)
+	if es[0].Kind != "program" || es[1].Kind != "fact" {
+		t.Fatal("a start is placed when it was noticed:", es)
+	}
+	if l := eventLine(es[0]); !strings.Contains(l, time.Unix(1005, 0).Format("15:04:05")+"  prog   game started") {
+		t.Error(l)
+	}
+	if l := eventLine(es[2]); !strings.Contains(l, "prog   game ended after 16m35s") {
+		t.Error(l)
+	}
+	got := brief(State{}, time.Unix(2100, 0), func(_ time.Time, fn func(Record)) error {
+		for _, r := range es[:1] {
+			fn(r)
+		}
+		return nil
+	})
+	if got != briefHead+"no problems now" {
+		t.Error("programs reach the hook line:", got)
+	}
+}

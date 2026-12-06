@@ -324,8 +324,23 @@ func (s *summary) print(w io.Writer) {
 	}
 }
 
+// when is the time an event stands for. A program's start is noticed at a
+// process scan, up to a minute later, but the kernel says when it began.
+func when(r Record) int64 {
+	if r.Kind == "program" && r.New == "started" && r.Val > 0 {
+		return int64(r.Val)
+	}
+	return r.T
+}
+
+// sortEvents puts events in the order they happened, not in the order they
+// were noticed.
+func sortEvents(es []Record) {
+	sort.SliceStable(es, func(a, b int) bool { return when(es[a]) < when(es[b]) })
+}
+
 func eventLine(r Record) string {
-	at := time.Unix(r.T, 0).Format("01-02 15:04:05")
+	at := time.Unix(when(r), 0).Format("01-02 15:04:05")
 	l, u := label(r.Key)
 	switch r.Kind {
 	case "alert":
@@ -424,6 +439,11 @@ func eventLine(r Record) string {
 			return fmt.Sprintf("%s  link   %s: dropped and came back between reads (%.0f carrier changes), now %s", at, r.Key, r.Val, r.New)
 		}
 		return fmt.Sprintf("%s  link   %s: %s -> %s", at, r.Key, orNone(r.Old), orNone(r.New))
+	case "program":
+		if r.New == "ended" {
+			return fmt.Sprintf("%s  prog   %s ended after %s", at, r.Key, fmtSecs(r.Secs))
+		}
+		return fmt.Sprintf("%s  prog   %s started", at, r.Key)
 	case "shutdown":
 		return at + "  stop   system shutting down"
 	case "boot":
@@ -740,6 +760,7 @@ func cmdRange(w io.Writer, args []string) error {
 		fmt.Fprintf(w, "Snapshot %s: %s (azor snapshot %s)\n", time.Unix(r.T, 0).Format("01-02 15:04:05"), r.Key, time.Unix(r.T, 0).Format("15:04"))
 	}
 	fmt.Fprintln(w, "Events:")
+	sortEvents(events)
 	for _, e := range events {
 		fmt.Fprintln(w, " ", eventLine(e))
 	}
@@ -968,14 +989,17 @@ func cmdEvents(w io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
-	n := 0
+	var es []Record
 	err = loadAll(dataDir(), from, to, func(r Record) { // also the long-term copy, like azor json events
 		if r.Type == "event" {
-			n++
-			fmt.Fprintln(w, eventLine(r))
+			es = append(es, r)
 		}
 	})
-	if n == 0 && err == nil {
+	sortEvents(es)
+	for _, r := range es {
+		fmt.Fprintln(w, eventLine(r))
+	}
+	if len(es) == 0 && err == nil {
 		fmt.Fprintln(w, "No events.")
 	}
 	return err
@@ -1132,7 +1156,7 @@ func brief(s State, now time.Time, events func(time.Time, func(Record)) error) s
 	}
 	last, count := map[string]Record{}, map[string]int{}
 	if err := events(now, func(r Record) {
-		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" {
+		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" {
 			return
 		}
 		k := r.Kind + " " + r.Key

@@ -476,7 +476,11 @@ type proc struct {
 	StallIO  float64 `json:"stall_io,omitempty"`
 }
 
-type procScan struct{ prev map[string]uint64 }
+type procScan struct {
+	prev  map[string]uint64
+	root  string     // "" in production, a fixture directory in tests
+	procs []procInfo // every process with memory in the last scan, for programs
+}
 
 // parseProcStat takes the name from inside the outermost parentheses, as
 // names may contain spaces and brackets.
@@ -498,10 +502,11 @@ func parseProcStat(s string) (name, start string, ticks uint64, rssPages float64
 // top returns the busiest and largest processes by name only (comm, at most
 // 15 characters); same-named processes are added together.
 func (p *procScan) top(seconds float64, n int, watch []string) (cpu, mem, watched []proc) {
-	files, _ := filepath.Glob("/proc/[0-9]*/stat")
+	files, _ := filepath.Glob(p.root + "/proc/[0-9]*/stat")
 	cur := make(map[string]uint64, len(files))
 	ct, rs := map[string]float64{}, map[string]float64{}
 	page := float64(os.Getpagesize()) / (1 << 20)
+	p.procs = p.procs[:0]
 	for _, f := range files {
 		name, start, ticks, rss, ok := parseProcStat(readStr(f))
 		if !ok {
@@ -509,10 +514,19 @@ func (p *procScan) top(seconds float64, n int, watch []string) (cpu, mem, watche
 		}
 		key := f + "@" + start
 		cur[key] = ticks
+		c := 0.0
 		if old, seen := p.prev[key]; seen && ticks > old && seconds > 0 {
-			ct[name] += float64(ticks-old) / seconds // 100 ticks/s = percent
+			c = float64(ticks-old) / seconds // 100 ticks/s = percent
+			ct[name] += c
 		}
 		rs[name] += rss * page
+		if rss > 0 { // not a kernel thread or a zombie
+			pid, err1 := strconv.Atoi(filepath.Base(filepath.Dir(f)))
+			st, err2 := strconv.ParseUint(start, 10, 64)
+			if err1 == nil && err2 == nil {
+				p.procs = append(p.procs, procInfo{pid: pid, name: name, start: st, cpu: c, mb: rss * page})
+			}
+		}
 	}
 	p.prev = cur
 	pick := func(m map[string]float64, min float64) (out []kv) {

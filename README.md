@@ -43,7 +43,7 @@ Optional: everything is detected without it. `azor init` creates `~/.config/azor
 # collect everything except network traffic
 modules = all, -network
 
-# follow these programs
+# follow these programs: their load, and when they start and end
 watch.processes = firefox, steam
 
 # report when this file changes (it is never opened)

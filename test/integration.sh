@@ -333,8 +333,25 @@ scenario_json() {
 	check "a bad view is an error" sh -c "! env XDG_STATE_HOME='$H/state' '$ROOT/azor' json nonsense"
 }
 
+scenario_programs() {
+	echo "== programs: a watched program's start and end, in the order they happened"
+	MODULES="cpu, memory, processes, programs" EXTRA="watch.processes = azorprogtest" setup programs
+	cp "$(command -v sleep)" "$H/bin/azorprogtest"
+	start; sleep 1.5 # it starts after the daemon: a first start does not report what already runs
+	"$H/bin/azorprogtest" 60 &
+	local p=$!
+	waitfor "the start" has 'prog +azorprogtest started'
+	kill "$p"; wait "$p" 2>/dev/null
+	waitfor "the end" has 'prog +azorprogtest ended after'
+	stopd
+	check "the start is reported once" test "$(count 'azorprogtest started')" -eq 1
+	local first; first=$(az events 1h | grep azorprogtest | head -1)
+	check "the start is listed before its end" grep -q started <<<"$first"
+	az json events 1h | json_ok events "assert any(e['kind']=='program' and e['new']=='started' and e['val']>0 for e in d['data'])"; [ $? -eq 0 ] && ok "JSON has the start time" || bad "JSON has the start time"
+}
+
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify suspend snapshot snapshot_config longterm space journal skill compare_raw json)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify suspend snapshot snapshot_config longterm space journal skill compare_raw json programs)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
