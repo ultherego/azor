@@ -203,10 +203,8 @@ func (s *sensors) facts() map[string]string {
 	s.inventory(put)
 	s.tuning(put)
 	put("kernel", readStr(s.root+"/proc/sys/kernel/osrelease"))
-	c := s.root + "/sys/devices/system/cpu/cpu0/cpufreq/"
-	put("cpu_governor", readStr(c+"scaling_governor"))
-	put("cpu_epp", readStr(c+"energy_performance_preference"))
-	put("platform_profile", readStr(s.root+"/sys/firmware/acpi/platform_profile"))
+	put("cpu_governor", readStr(s.root+"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"))
+	s.followFacts(put)
 	sched := readStr(s.root + "/sys/kernel/sched_ext/state")
 	if o := readStr(s.root + "/sys/kernel/sched_ext/root/ops"); o != "" {
 		sched = o
@@ -244,6 +242,57 @@ func (s *sensors) quickFacts(put func(k, v string)) {
 	if g := s.gpu.dir; g != "" && !s.gpuAsleep() && (readStr(g+"/boot_vga") != "0" || readStr(g+"/power/control") != "auto") {
 		put("gpu_level", readStr(g+"/power_dpm_force_performance_level"))
 	}
+}
+
+// followFacts are settings that tools switch together with the quick ones (a
+// game mode sets the governor and the energy preference), but whose read may
+// cost a firmware call or a read on another CPU: they are read every sample
+// only in the sample where a quick setting changed and for followSecs (two
+// samples, if longer) after it (see readQuick), and else with the full read.
+func (s *sensors) followFacts(put func(k, v string)) {
+	put("cpu_epp", readStr(s.root+"/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"))
+	put("platform_profile", readStr(s.root+"/sys/firmware/acpi/platform_profile"))
+}
+
+const followSecs = 20 // seconds after a change of a quick setting while the followFacts are read too
+
+// followWindow is the time after a change of a quick setting or display
+// mode while the followFacts are read every sample. A change of the
+// followFacts does not extend it, and a clock set back closes it: it never
+// lasts longer than its length.
+type followWindow struct {
+	until  time.Time
+	length time.Duration
+}
+
+func (w *followWindow) open(now time.Time, length time.Duration) {
+	w.until, w.length = now.Add(length), length
+}
+
+func (w *followWindow) on(now time.Time) bool {
+	left := w.until.Sub(now)
+	return left > 0 && left <= w.length
+}
+
+// readQuick merges the quick settings (when facts are on) and the display
+// modes (outs, when outsOK) read at now into cur. When one of them has
+// changed, and in the window after it, the followFacts are read as well.
+func (s *sensors) readQuick(cur, outs map[string]string, outsOK, facts bool, now time.Time) (map[string]string, bool) {
+	fresh := map[string]string{}
+	put := func(k, v string) { fresh[k] = v }
+	if facts {
+		s.quickFacts(put)
+	}
+	next, changed := mergeQuick(cur, fresh, outs, outsOK)
+	quickChanged := changed
+	if facts && (changed || s.follow.on(now)) {
+		s.followFacts(put)
+		next, changed = mergeQuick(cur, fresh, outs, outsOK)
+	}
+	if quickChanged {
+		s.follow.open(now, max(followSecs*time.Second, 2*s.cfg.Sample))
+	}
+	return next, changed
 }
 
 // mergeQuick puts quick readings into the current facts. A setting counts

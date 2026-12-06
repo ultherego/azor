@@ -579,21 +579,17 @@ func runDaemon() error {
 	}
 	// quick reads display modes and a few settings every sample (see
 	// quickFacts), so that their change is recorded within seconds, not at
-	// the next full read.
+	// the next full read; for a while after a change, the followFacts too.
 	quick := func(t time.Time) {
 		if st.Facts == nil {
 			return
-		}
-		fresh := map[string]string{}
-		if cfg.on("facts") {
-			s.quickFacts(func(k, v string) { fresh[k] = v })
 		}
 		var outs map[string]string
 		outsOK := false
 		if dt != nil {
 			outs, outsOK = dt.quickOutputs(t)
 		}
-		if next, changed := mergeQuick(st.Facts, fresh, outs, outsOK); changed {
+		if next, changed := s.readQuick(st.Facts, outs, outsOK, cfg.on("facts"), t); changed {
 			st.Facts = next
 			change("fact", next, t)
 			if progs != nil { // what started or ended just before: often the cause

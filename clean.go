@@ -52,7 +52,11 @@ func cleanFacts(m map[string]string) map[string]string {
 }
 
 func (r *Record) clean() {
-	r.Kind, r.Key, r.Old, r.New, r.Routine = clean(r.Kind), clean(r.Key), clean(r.Old), clean(r.New), clean(r.Routine)
+	text := clean
+	if r.Kind == "context" { // lists of process names, longer than other text
+		text = func(s string) string { return cleanTo(s, ctxLen) }
+	}
+	r.Kind, r.Key, r.Old, r.New, r.Routine = clean(r.Kind), clean(r.Key), text(r.Old), text(r.New), text(r.Routine)
 	for _, l := range [][]proc{r.CPU, r.Mem, r.Watch, r.Services, r.Desktop, r.System} {
 		cleanProcs(l)
 	}

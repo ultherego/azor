@@ -38,15 +38,16 @@ import (
 // it does not crowd out what started only then.
 
 const (
-	progCPU     = 50  // percent of one thread, over a minute
-	progYoung   = 120 // seconds: processes this young are read every sample
-	progFull    = 60  // seconds between reads of every process
-	ctxWindow   = 20  // seconds before a setting change whose processes are named (more with a longer sample)
-	ctxNames    = 5   // names listed of each kind, the largest first
-	ctxLookback = 10  // minutes before a change looked at for routine names:
-	ctxRoutine  = 6   // a name started in this many of them is routine
-	maxNewReads = 256 // new processes read in one sample; more wait for the next
-	progPause   = 10  // seconds between listings beyond which an end is not timed
+	progCPU     = 50   // percent of one thread, over a minute
+	progYoung   = 120  // seconds: processes this young are read every sample
+	progFull    = 60   // seconds between reads of every process
+	ctxWindow   = 20   // seconds before a setting change whose processes are named (more with a longer sample)
+	ctxNames    = 40   // names listed of each kind at most, in the order of their time
+	ctxLen      = 1024 // characters that ctxNames names (at most 15 each, with counts) fit in
+	ctxLookback = 10   // minutes before a change looked at for routine names:
+	ctxRoutine  = 6    // a name started in this many of them is routine
+	maxNewReads = 256  // new processes read in one sample; more wait for the next
+	progPause   = 10   // seconds between listings beyond which an end is not timed
 )
 
 var pageMB = float64(os.Getpagesize()) / (1 << 20)
@@ -73,7 +74,6 @@ type procEntry struct {
 	name  string
 	start uint64 // clock ticks after boot
 	ticks uint64 // CPU ticks at the last full read, if full
-	mb    float64
 	skip  bool   // a kernel thread or a command Azor runs: never named
 	full  bool   // read by a full read
 	gen   uint32 // the last listing that had it
@@ -82,8 +82,9 @@ type procEntry struct {
 // procSpan is a process that started or ended lately.
 type procSpan struct {
 	name       string
-	start, end int64 // unix seconds
-	mb         float64
+	start, end int64  // unix seconds
+	tick       uint64 // the start in clock ticks after boot: the order of starts
+	pid        int    // the order of starts in one tick
 }
 
 type programs struct {
@@ -104,6 +105,7 @@ type programs struct {
 	known      map[int]*procEntry
 	ended      []procSpan         // ended in the last minute
 	minutes    map[string][]int64 // the minutes (unix/60) a process of the name started in, for ctxLookback
+	clockAt    int64              // when followClock last looked: once a sample
 	gen        uint32
 	buf        []byte
 	ids        []string   // reused for each listing
@@ -151,15 +153,44 @@ func (g *programs) readBtime() {
 // followClock reads the boot time again when the clock was set, since start
 // times count from it.
 func (g *programs) followClock(now int64) {
+	if now == g.clockAt {
+		return
+	}
+	g.clockAt = now
 	f := strings.Fields(readStr(g.root + "/proc/uptime"))
 	if len(f) == 0 {
 		return
 	}
 	if up, err := strconv.ParseFloat(f[0], 64); err == nil {
 		if d := float64(now) - up - float64(g.btime); d > 2 || d < -2 {
+			old := g.btime
 			g.readBtime()
+			g.shift(g.btime - old)
 		}
 	}
+}
+
+// shift moves the times kept from before the clock was set by d, the change
+// of the boot time, so that they compare with the times read after it.
+func (g *programs) shift(d int64) {
+	if d == 0 {
+		return
+	}
+	for i := range g.ended {
+		g.ended[i].start += d
+		g.ended[i].end += d
+	}
+	for _, ms := range g.minutes {
+		for i := range ms {
+			ms[i] += d / 60
+		}
+	}
+	for _, n := range g.names {
+		n.start += d
+	}
+	g.knownUntil += d
+	g.baseT += d
+	g.lastRead += d
 }
 
 func (g *programs) unix(ticks uint64) int64 { return g.btime + int64(ticks/100) }
@@ -217,7 +248,7 @@ func (g *programs) see(id string, pid int, now int64) (procInfo, uint64, bool) {
 	}
 	e := g.known[pid]
 	if e != nil && e.start != st { // the pid was taken by a new process
-		g.gone(e, now)
+		g.gone(pid, e, now)
 		e = nil
 	}
 	if e == nil {
@@ -227,7 +258,7 @@ func (g *programs) see(id string, pid int, now int64) (procInfo, uint64, bool) {
 	e.gen = g.gen
 	if rss <= 0 {
 		if !e.skip { // it has ended and waits for its parent to collect it
-			g.gone(e, now)
+			g.gone(pid, e, now)
 			e.skip = true
 		}
 		return procInfo{}, 0, false
@@ -235,9 +266,9 @@ func (g *programs) see(id string, pid int, now int64) (procInfo, uint64, bool) {
 	if t := g.unix(st); !e.skip && e.name != name && t >= now-g.window-(ctxLookback+1)*60 {
 		g.startedIn(name, t/60) // also under a name taken later, by running another program
 	}
-	e.name, e.mb = name, rss*pageMB
+	e.name = name
 	cpu := float64(ticks) / float64(max(now-g.unix(st), 60)) // 100 ticks/s = percent
-	return procInfo{pid: pid, name: name, start: st, cpu: cpu, mb: e.mb}, ticks, true
+	return procInfo{pid: pid, name: name, start: st, cpu: cpu, mb: rss * pageMB}, ticks, true
 }
 
 func (g *programs) startedIn(name string, minute int64) {
@@ -252,9 +283,9 @@ func (g *programs) startedIn(name string, minute int64) {
 
 // gone keeps a process that ended for the context, when the end is known to
 // the sample: not after a suspend or a pause, which would date it later.
-func (g *programs) gone(e *procEntry, now int64) {
+func (g *programs) gone(pid int, e *procEntry, now int64) {
 	if !e.skip && g.exact {
-		g.ended = append(g.ended, procSpan{name: e.name, start: g.unix(e.start), end: now, mb: e.mb})
+		g.ended = append(g.ended, procSpan{name: e.name, start: g.unix(e.start), end: now, tick: e.start, pid: pid})
 	}
 }
 
@@ -263,7 +294,7 @@ func (g *programs) gone(e *procEntry, now int64) {
 func (g *programs) forget(now int64) {
 	for pid, e := range g.known {
 		if e.gen != g.gen {
-			g.gone(e, now)
+			g.gone(pid, e, now)
 			delete(g.known, pid)
 		}
 	}
@@ -323,9 +354,9 @@ func (g *programs) tick(now int64) []Record {
 
 func (g *programs) listed(now int64) {
 	g.gen++
+	g.followClock(now) // first: the last listing's time moves with a clock set
 	g.exact = g.lastRead > 0 && now >= g.lastRead && now-g.lastRead <= g.pause
 	g.lastRead = now
-	g.followClock(now)
 }
 
 // scan reads every process. CPU is measured over the minute since the last
@@ -445,9 +476,9 @@ func (g *programs) context(now int64) Record {
 			*to = append(*to, p)
 		}
 	}
-	for _, e := range g.known {
+	for pid, e := range g.known {
 		if t := g.unix(e.start); !e.skip && e.name != "" && t >= from && t <= now {
-			add(&started, procSpan{name: e.name, mb: e.mb})
+			add(&started, procSpan{name: e.name, start: t, tick: e.start, pid: pid})
 		}
 	}
 	for _, e := range g.ended {
@@ -458,39 +489,62 @@ func (g *programs) context(now int64) Record {
 			add(&ended, e)
 		}
 	}
-	return Record{T: now, Type: "event", Kind: "context", Key: "before", New: nameList(started, true),
-		Old: nameList(ended, true), Routine: nameList(usual, false), Secs: g.window}
+	return Record{T: now, Type: "event", Kind: "context", Key: "before", New: nameList(started, startedBefore, true),
+		Old: nameList(ended, endedBefore, true), Routine: nameList(usual, nil, false), Secs: g.window}
 }
 
-// nameList lists the names the largest first, ctxNames of them at most, with
-// how many processes had each name when counted.
-func nameList(ps []procSpan, counted bool) string {
-	count, size := map[string]int{}, map[string]float64{}
+// startedBefore orders processes by their start: in one clock tick (10 ms)
+// by pid, so a launcher comes before what it starts.
+func startedBefore(a, b procSpan) bool { return a.tick < b.tick || a.tick == b.tick && a.pid < b.pid }
+
+// endedBefore orders processes by their end, and those that ended in one
+// sample by their start.
+func endedBefore(a, b procSpan) bool { return a.end < b.end || a.end == b.end && startedBefore(a, b) }
+
+// nameList lists the names, with how many processes had each name when
+// counted. With an order (less), each name stands where its latest process
+// does, so the last names are the closest to the change, and past ctxNames
+// the earliest are counted, not named. Without one the names go
+// alphabetically, and the rest are counted at the end.
+func nameList(ps []procSpan, less func(a, b procSpan) bool, counted bool) string {
+	count, last := map[string]int{}, map[string]procSpan{}
 	for _, p := range ps {
 		n := clean(p.name)
+		if c := count[n]; c == 0 || less != nil && less(last[n], p) {
+			last[n] = p
+		}
 		count[n]++
-		size[n] = max(size[n], p.mb)
 	}
 	names := make([]string, 0, len(count))
 	for n := range count {
 		names = append(names, n)
 	}
 	sort.Slice(names, func(a, b int) bool {
-		if size[names[a]] != size[names[b]] {
-			return size[names[a]] > size[names[b]]
+		if x, y := last[names[a]], last[names[b]]; less != nil {
+			if less(x, y) {
+				return true
+			}
+			if less(y, x) {
+				return false
+			}
 		}
 		return names[a] < names[b]
 	})
 	var parts []string
-	for i, n := range names {
-		if i == ctxNames {
-			parts = append(parts, fmt.Sprintf("+%d more", len(names)-i))
-			break
-		}
+	more := ""
+	if n := len(names) - ctxNames; n > 0 && less != nil {
+		parts, names = append(parts, fmt.Sprintf("+%d earlier", n)), names[n:]
+	} else if n > 0 {
+		more, names = fmt.Sprintf("+%d more", n), names[:ctxNames]
+	}
+	for _, n := range names {
 		if counted && count[n] > 1 {
 			n += fmt.Sprintf(" (%d)", count[n])
 		}
 		parts = append(parts, n)
+	}
+	if more != "" {
+		parts = append(parts, more)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -508,6 +562,9 @@ func (g *programs) running(pid int, start uint64) bool {
 // has none left, its processes are looked for again, as new ones of the same
 // name may have started since the last scan.
 func (g *programs) alive(now int64) (out []Record) {
+	if len(g.procs) > 0 || len(g.names) > 0 {
+		g.followClock(now) // what ends now is timed from a boot time read after a clock set
+	}
 	for pid, f := range g.procs {
 		if !g.running(pid, f.start) {
 			delete(g.procs, pid)

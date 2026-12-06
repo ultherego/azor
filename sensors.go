@@ -146,6 +146,7 @@ type gpuDev struct {
 }
 
 type sensors struct {
+	follow              followWindow // when the followFacts are read every sample
 	cfg                 Config
 	root                string // "" in production, a fixture directory in tests
 	gpu                 gpuDev

@@ -2535,39 +2535,44 @@ func TestProgramContext(t *testing.T) {
 		l := eventLine(g.context(now))
 		return l[strings.Index(l, "ctx"):]
 	}
-	proc(20, 1, "launcher", 200100, 100) // 3001
-	proc(21, 1, "wrapper", 200100, 200)
+	proc(20, 1, "wrapper", 200100, 100)       // 3001: it starts the game
+	proc(21, 1, "game", 200200, 2000)         // 3002
 	proc(22, 9999, "journalctl", 200100, 300) // a command of Azor's own
 	proc(23, 0, "kworker/1:0", 200100, 0)
 	g.tick(3002)
 	gone(10)
 	g.tick(3004)
-	if got := ctx(3005); got != "ctx    20 s before: started wrapper, launcher; ended Old.exe" {
+	if got := ctx(3005); got != "ctx    20 s before: started wrapper, game; ended Old.exe" {
 		t.Fatal(got)
 	}
 	if got := ctx(3030); got != "ctx    20 s before: no process started or ended" {
 		t.Fatal("outside the window:", got)
 	}
 	g.tick(3029) // a sample before: what ends next is timed
-	for i, n := range []string{"w1", "w2", "w3", "dup", "dup", "w4", "w5", "w6"} {
-		proc(30+i, 1, n, 203000, 600-50*i) // 3030
+	for i, n := range []string{"late", "dup", "dup", "early"} {
+		proc(30+i, 1, n, uint64(203000-100*i), 100) // late 3030, dup 3029 and 3028, early 3027
 	}
-	gone(21) // started and ended within the window: in both lists
+	proc(34, 1, "launcher", 202710, 100) // 3027 too, after early,
+	proc(35, 1, "child", 202750, 100)    // and before its child
+	gone(20)
+	gone(21) // in the same listing as its wrapper, which started first
 	g.tick(3031)
-	if got := ctx(3032); got != "ctx    20 s before: started w1, w2, w3, dup (2), w4, +2 more; ended wrapper" {
-		t.Fatal("the largest first, at most five:", got)
+	if got := ctx(3032); got != "ctx    20 s before: started early, launcher, child, dup (2), late; ended wrapper, game" {
+		t.Fatal("in the order they started:", got)
 	}
 	// A script's polling loop starts the same name in most minutes: it is
 	// listed apart, as routine. A game that failed and was started again
 	// within a minute is not routine.
-	for pid := 30; pid < 38; pid++ {
+	for pid := 30; pid < 36; pid++ {
 		gone(pid)
 	}
 	for i := 0; i < 10; i++ { // minutes 51 to 60
 		at := int64(3060 + 60*i)
 		proc(60+i, 1, "poll", uint64(at-1000)*100, 50)
+		proc(90+i, 1, "a-poll", uint64(at-1000)*100+10, 50)
 		g.tick(at)
 		gone(60 + i)
+		gone(90 + i)
 		g.tick(at + 2)
 	}
 	proc(70, 1, "Game.exe", (3681-1000)*100, 3000)
@@ -2576,12 +2581,14 @@ func TestProgramContext(t *testing.T) {
 	g.tick(3686)
 	proc(71, 1, "Game.exe", (3690-1000)*100, 3000)
 	proc(72, 1, "poll", (3690-1000)*100, 50)
+	proc(74, 1, "a-poll", (3690-1000)*100+10, 50) // started after poll: routine names go by name
 	g.tick(3692)
-	if got := ctx(3700); got != "ctx    20 s before: started Game.exe (2); ended Game.exe; routine: poll" {
+	if got := ctx(3700); got != "ctx    20 s before: started Game.exe (2); ended Game.exe; routine: a-poll, poll" {
 		t.Fatal("routine apart:", got)
 	}
 	gone(71)
 	gone(72)
+	gone(74)
 	g.tick(3702)
 	proc(73, 1, "poll", (3755-1000)*100, 50)
 	g.tick(3756)
@@ -2639,7 +2646,7 @@ func TestProgramTiming(t *testing.T) {
 	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 4600", "proc/uptime": "2082.00 1000.00"})
 	proc(12, "launched", "S", 208100, 100) // 1 s before, by the boot clock
 	g.tick(6682)
-	if got := ctx(6683); g.btime != 4600 || got != "ctx    30 s before: started launched" {
+	if got := ctx(6683); g.btime != 4600 || got != "ctx    30 s before: started launched; ended worker" { // 23 s before, by the boot clock
 		t.Fatal("the clock was set:", g.btime, got)
 	}
 	// A process that cannot be read is not tried again every sample.
@@ -2647,6 +2654,23 @@ func TestProgramTiming(t *testing.T) {
 	g.tick(6684)
 	if e := g.known[13]; e == nil || !e.skip {
 		t.Fatal("an unreadable process:", e)
+	}
+	// At most ctxNames names of each kind, the latest: the earliest are
+	// counted. Names as long as the kernel keeps them, two of each.
+	for i := 0; i < ctxNames+2; i++ {
+		for j := 0; j < 2; j++ {
+			proc(100+2*i+j, fmt.Sprintf("long-process-%02d", i), "S", uint64(6690-4600)*100+uint64(i), 100) // the boot time moved above
+		}
+	}
+	g.tick(6690)
+	last := fmt.Sprintf("long-process-%02d (2)", ctxNames+1)
+	if got := ctx(6691); !strings.HasPrefix(got, "ctx    30 s before: started +3 earlier, long-process-02 (2), long-process-03 (2), ") ||
+		!strings.HasSuffix(got, last) {
+		t.Fatal("a limit:", got)
+	}
+	rec := g.context(6691)
+	if rec.clean(); !strings.HasSuffix(rec.New, last) { // as it is saved and read back
+		t.Fatal("a list cut when saved:", len(rec.New), rec.New)
 	}
 }
 
@@ -2717,6 +2741,189 @@ func TestQuickFacts(t *testing.T) {
 	put(t, r, map[string]string{d + "boot_vga": "1", d + "power/runtime_status": "suspended"})
 	if _, ok := read()["gpu_level"]; ok {
 		t.Error("a sleeping card is read")
+	}
+}
+
+func TestReadQuick(t *testing.T) {
+	r := t.TempDir()
+	c := "sys/devices/system/cpu/cpu0/cpufreq/"
+	gov, epp, prof := c+"scaling_governor", c+"energy_performance_preference", "sys/firmware/acpi/platform_profile"
+	put(t, r, map[string]string{gov: "powersave", epp: "balance_performance", prof: "balanced"})
+	s := newSensors(defaults(), r)
+	cur := map[string]string{"cpu_governor": "powersave", "cpu_epp": "balance_performance", "platform_profile": "balanced"}
+	at := func(sec int) time.Time { return time.Unix(int64(10000+sec), 0) }
+	put(t, r, map[string]string{epp: "performance"})
+	if next, ch := s.readQuick(cur, nil, false, true, at(0)); ch {
+		t.Fatal("alone, the energy preference waits for the full read:", next)
+	}
+	put(t, r, map[string]string{gov: "performance"})
+	next, ch := s.readQuick(cur, nil, false, true, at(2))
+	if !ch || next["cpu_governor"] != "performance" || next["cpu_epp"] != "performance" || next["platform_profile"] != "balanced" {
+		t.Fatal("switched with the governor, read with it:", next)
+	}
+	put(t, r, map[string]string{prof: "performance"})
+	if next, ch = s.readQuick(next, nil, false, true, at(21)); !ch || next["platform_profile"] != "performance" {
+		t.Fatal("read for a while after the change:", next)
+	}
+	put(t, r, map[string]string{prof: "balanced"})
+	if _, ch = s.readQuick(next, nil, false, true, at(23)); ch {
+		t.Fatal("a change of the followed settings kept the window open")
+	}
+	put(t, r, map[string]string{gov: "powersave"})
+	if next, ch = s.readQuick(next, nil, false, true, at(30)); !ch || next["platform_profile"] != "balanced" {
+		t.Fatal("switched with the governor again:", next)
+	}
+	put(t, r, map[string]string{epp: "power"})
+	if _, ch = s.readQuick(next, nil, false, true, at(32-3600)); ch {
+		t.Fatal("the clock was set back an hour, and the window lasted it")
+	}
+	put(t, r, map[string]string{gov: "schedutil"})
+	if _, ch = s.readQuick(next, nil, false, false, at(34)); ch {
+		t.Fatal("read with facts off")
+	}
+	if cur["cpu_epp"] != "balance_performance" {
+		t.Fatal("the baseline was changed in place:", cur)
+	}
+}
+
+func TestNameList(t *testing.T) {
+	sp := func(name string, tick uint64, pid int, end int64) procSpan {
+		return procSpan{name: name, tick: tick, pid: pid, end: end}
+	}
+	for _, c := range []struct {
+		ps         []procSpan
+		less       func(a, b procSpan) bool
+		want, rule string
+	}{
+		{[]procSpan{sp("sh", 100, 10, 0), sp("game", 500, 20, 0), sp("sh", 999, 30, 0)}, startedBefore, "game, sh (2)", "each name where its latest process started"},
+		{[]procSpan{sp("wrapper", 500, 11, 0), sp("game", 500, 12, 0)}, startedBefore, "wrapper, game", "in one tick by pid"},
+		{[]procSpan{sp("b", 300, 1, 20), sp("a", 900, 2, 10), sp("d", 400, 3, 20), sp("c", 200, 4, 20)}, endedBefore, "a, c, b, d", "by end, then by start"},
+		{[]procSpan{sp("y", 100, 1, 0), sp("x", 100, 1, 0)}, startedBefore, "x, y", "at the same time by name"},
+		{[]procSpan{sp("b", 300, 1, 0), sp("c", 100, 2, 0), sp("a", 200, 3, 0)}, nil, "a, b, c", "routine names by name"},
+	} {
+		if got := nameList(c.ps, c.less, true); got != c.want {
+			t.Errorf("%s: %q", c.rule, got)
+		}
+	}
+	ps := []procSpan{sp("sh", 1, 1, 0)}
+	for i := 0; i < ctxNames; i++ {
+		ps = append(ps, sp(fmt.Sprintf("n%02d", i), uint64(10+i), 10+i, 0))
+	}
+	ps = append(ps, sp("sh", 1000, 1000, 0))
+	if got := nameList(ps, startedBefore, true); !strings.HasPrefix(got, "+1 earlier, n01, n02, ") || !strings.HasSuffix(got, fmt.Sprintf("n%02d, sh (2)", ctxNames-1)) {
+		t.Error("the latest kept:", got)
+	}
+	if got := nameList(ps, nil, false); !strings.HasPrefix(got, "n00, n01, ") || !strings.HasSuffix(got, fmt.Sprintf("n%02d, +1 more", ctxNames-1)) {
+		t.Error("routine names cut at the end:", got)
+	}
+	// The longest list there can be: ctxNames names as long as the kernel
+	// keeps them, with five-digit counts, after the most earlier names.
+	if n := len("+10000 earlier") + ctxNames*len(", 123456789012345 (10000)"); n > ctxLen {
+		t.Errorf("a context list of %d characters is cut at %d", n, ctxLen)
+	}
+	long := strings.Repeat("a", ctxLen)
+	r := Record{Kind: "context", New: long, Old: long, Routine: long}
+	if r.clean(); r.New != long || r.Old != long || r.Routine != long {
+		t.Error("a context list was cut")
+	}
+	r = Record{Kind: "fact", New: long}
+	if r.clean(); len(r.New) != 240 {
+		t.Error("other text kept:", len(r.New))
+	}
+}
+
+func TestProgramContextOrder(t *testing.T) {
+	r := t.TempDir()
+	proc := func(pid int, name string, start uint64) {
+		put(t, r, map[string]string{fmt.Sprintf("proc/%d/stat", pid): fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 1000 100 0", pid, name, start)})
+	}
+	gone := func(pid int) { os.RemoveAll(filepath.Join(r, "proc", fmt.Sprint(pid))) }
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 1000", "proc/meminfo": "MemTotal: 16000000 kB"})
+	g := newPrograms(r, nil, 1<<40)
+	g.self = 9999
+	g.tick(3000)
+	proc(10, "a", 201000)       // 3010
+	proc(11, "b", 201500)       // 3015
+	proc(20, "wrapper", 201600) // 3016, in one tick
+	proc(21, "game", 201600)    // with what it starts
+	g.tick(3016)
+	gone(11) // b ends first, although it started later
+	g.tick(3018)
+	gone(10)
+	gone(20)
+	gone(21)
+	g.tick(3020)
+	l := eventLine(g.context(3021))
+	if got := l[strings.Index(l, "ctx"):]; got != "ctx    20 s before: started a, b, wrapper, game; ended b, a, wrapper, game" {
+		t.Fatal(got)
+	}
+}
+
+// When the clock is set, the times kept from before it move with the boot
+// time: routine names, how long a watched program ran, CPU over a minute.
+func TestProgramsClockShift(t *testing.T) {
+	r := t.TempDir()
+	proc := func(pid int, name string, utime int, start uint64) {
+		put(t, r, map[string]string{fmt.Sprintf("proc/%d/stat", pid): fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 %d 0 0 0 20 0 1 0 %d 1000 100 0", pid, name, utime, start)})
+	}
+	gone := func(pid int) { os.RemoveAll(filepath.Join(r, "proc", fmt.Sprint(pid))) }
+	setClock := func(btime, up int) {
+		put(t, r, map[string]string{"proc/stat": fmt.Sprintf("cpu  1 2 3\nbtime %d", btime), "proc/uptime": fmt.Sprintf("%d.00 1000.00", up)})
+	}
+	put(t, r, map[string]string{"proc/meminfo": "MemTotal: 16000000 kB"})
+	setClock(1000, 2000)
+	g := newPrograms(r, []string{"tool"}, 0)
+	g.self = 9999
+	for i := 0; i < 10; i++ { // a poll in minutes 51 to 60
+		at := 3060 + 60*i
+		setClock(1000, at-1000)
+		proc(60+i, "poll", 0, uint64(at-1000)*100)
+		g.tick(int64(at))
+		gone(60 + i)
+	}
+	proc(30, "tool", 0, (3600-1000)*100)   // watched, from 3600
+	proc(40, "busy", 100, (1500-1000)*100) // 1 s of CPU since 1500
+	setClock(1000, 2605)
+	g.scan(3605)
+	setClock(4600, 2612) // the clock is set an hour forward
+	proc(70, "poll", 0, 261100)
+	gone(30)
+	var ended []string
+	for _, e := range g.alive(7212) {
+		ended = append(ended, fmt.Sprint(e.Key, " ", e.New, " ", e.Secs))
+	}
+	if fmt.Sprint(ended) != "[tool ended 12]" {
+		t.Error("a watched program across the clock set:", ended)
+	}
+	g.tick(7212)
+	if l := eventLine(g.context(7213)); !strings.HasSuffix(l, "ctx    20 s before: started tool; ended tool; routine: poll") {
+		t.Error("routine names across the clock set:", l)
+	}
+	proc(40, "busy", 100+6000, (1500-1000)*100) // a full thread since 3605
+	setClock(4600, 2665)
+	var started []string
+	for _, e := range g.tick(7265) { // a minute after the last full read, by the boot clock
+		started = append(started, e.Key+" "+e.New)
+	}
+	if fmt.Sprint(started) != "[busy started]" {
+		t.Error("CPU over the minute across the clock set:", started)
+	}
+}
+
+func TestProgramsClockSetBack(t *testing.T) {
+	r := t.TempDir()
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 5000", "proc/uptime": "1000.00 1000.00", "proc/meminfo": "MemTotal: 16000000 kB"})
+	g := newPrograms(r, nil, 6000) // an earlier run recorded until now, by a clock an hour fast
+	g.self = 9999
+	g.scan(6000)
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 1400", "proc/uptime": "1010.00 1000.00",
+		"proc/20/stat": "20 (game) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100500 1000 300000 0"}) // 1 GB, 5 s ago
+	var got []string
+	for _, e := range g.tick(2410) { // the clock was set an hour back
+		got = append(got, e.Key+" "+e.New)
+	}
+	if fmt.Sprint(got) != "[game started]" {
+		t.Fatal("a start after the clock was set back:", got)
 	}
 }
 
