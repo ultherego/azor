@@ -12,7 +12,9 @@ MemoryHigh=100M
 MemoryMax=150M
 UMask=0077
 StateDirectory=azor
+StateDirectoryMode=0700
 RuntimeDirectory=azor
+RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
 
 # No internet, no new privileges, nothing writable except its own data.
