@@ -542,6 +542,92 @@ func TestPackagesAndBackups(t *testing.T) {
 	}
 }
 
+func TestPackagesReadAgainOnlyWhenChanged(t *testing.T) {
+	d := filepath.Join(t.TempDir(), "local") // its parent holds the lock file
+	put(t, d, map[string]string{"foo-1.0-1/files": "%BACKUP%\netc/foo.conf\tabc"})
+	old := time.Unix(1000, 0)
+	os.Chtimes(d, old, old)
+	c := &configScan{db: d}
+	n, conf := c.pkgs()
+	if !n["foo"] || len(conf) != 1 || conf[0] != "/etc/foo.conf" {
+		t.Fatal(n, conf)
+	}
+	n["example"] = true // what discover adds must not stay in the cache
+	put(t, d, map[string]string{"foo-1.0-1/files": "%BACKUP%\netc/foo.conf\tabc\netc/foo2.conf\tabc"})
+	os.Chtimes(d, old, old)
+	if n, conf := c.pkgs(); n["example"] || len(conf) != 1 {
+		t.Fatal("database not changed, so not read again:", n, conf)
+	}
+	put(t, d, map[string]string{"bar-2.0-1/files": "%BACKUP%\netc/bar.conf\tabc"})
+	later := time.Unix(2000, 0)
+	os.Chtimes(d, later, later)
+	if n, conf := c.pkgs(); !n["bar"] || len(conf) != 3 {
+		t.Fatal("a package was added, so read again:", n, conf)
+	}
+	// A folder whose list is not written yet, or a database that is locked,
+	// is read again next time even though the folder's time did not change.
+	os.MkdirAll(filepath.Join(d, "baz-1.0-1"), 0o755)
+	later = time.Unix(2500, 0) // a new folder changes the time
+	os.Chtimes(d, later, later)
+	if _, conf := c.pkgs(); len(conf) != 3 {
+		t.Fatal(conf)
+	}
+	put(t, d, map[string]string{"baz-1.0-1/files": "%BACKUP%\netc/baz.conf\tabc"})
+	os.Chtimes(d, later, later)
+	if _, conf := c.pkgs(); len(conf) != 4 {
+		t.Fatal("the list written after its folder was missed:", conf)
+	}
+	put(t, filepath.Dir(d), map[string]string{"db.lck": ""})
+	later = time.Unix(2700, 0) // a change while pacman works
+	os.Chtimes(d, later, later)
+	c.pkgs()
+	put(t, d, map[string]string{"baz-1.0-1/files": "%BACKUP%\netc/baz.conf\tabc\netc/baz2.conf\tabc"})
+	os.Chtimes(d, later, later)
+	os.Remove(filepath.Join(filepath.Dir(d), "db.lck"))
+	if _, conf := c.pkgs(); len(conf) != 5 {
+		t.Fatal("read during the lock was kept:", conf)
+	}
+	// A list that cannot be read is not kept either.
+	unread := filepath.Join(d, "baz-1.0-1/files")
+	os.Chmod(unread, 0)
+	later = time.Unix(2800, 0)
+	os.Chtimes(d, later, later)
+	if _, conf := c.pkgs(); len(conf) != 3 && os.Getuid() != 0 {
+		t.Fatal("unreadable list:", conf)
+	}
+	os.Chmod(unread, 0o600)
+	os.Chtimes(d, later, later)
+	if _, conf := c.pkgs(); len(conf) != 5 {
+		t.Fatal("a list unreadable before was not read again:", conf)
+	}
+	os.RemoveAll(filepath.Join(d, "bar-2.0-1"))
+	os.Chtimes(d, time.Unix(3000, 0), time.Unix(3000, 0))
+	if n, conf := c.pkgs(); n["bar"] || len(conf) != 4 {
+		t.Fatal("a removed package stayed:", n, conf)
+	}
+	c = &configScan{db: filepath.Join(d, "missing")}
+	if n, conf := c.pkgs(); len(n) != 0 || len(conf) != 0 {
+		t.Fatal("no package database:", n, conf)
+	}
+}
+
+func TestVmstatLine(t *testing.T) {
+	text := "pswpin 5\npswpin_extra 9\noom_kill 2\nwide 1 2\nprocs_blocked\t3\nempty \nglued7\nlater 1 2\nlater 4\nempty 6\n"
+	for key, want := range map[string]float64{"pswpin": 5, "pswpin_extra": 9, "oom_kill": 2, "procs_blocked": 3, "later": 4, "empty": 6} {
+		if v, ok := vmstat(text, key); !ok || v != want {
+			t.Errorf("%s = %v %v, want %v", key, v, ok, want)
+		}
+	}
+	for _, key := range []string{"pswp", "oom", "wide", "glued", "missing", ""} {
+		if v, ok := vmstat(text, key); ok {
+			t.Errorf("%q found: %v", key, v)
+		}
+	}
+	if _, ok := vmstat("", "oom_kill"); ok {
+		t.Error("empty text")
+	}
+}
+
 func TestConfigChangesUseMetadataOnly(t *testing.T) {
 	h := t.TempDir()
 	put(t, h, map[string]string{"foo/a.conf": "1"})

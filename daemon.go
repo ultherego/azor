@@ -560,7 +560,7 @@ func runDaemon() error {
 			change("file", fileMarks(cfg.WatchFiles), t)
 			if time.Since(conf.found) > 10*time.Minute {
 				conf.discover(append(running(st), svcNames...))
-				debug.FreeOSMemory() // the package list is large and short-lived
+				debug.FreeOSMemory() // the scan reads many files once; give that memory back
 			}
 			for _, e := range conf.changes() {
 				e.T = t.Unix()

@@ -111,12 +111,21 @@ func (h *health) aer(class, key string) (total float64, ok bool) {
 	return
 }
 
+// vmstat finds the line "key value" without splitting the whole text: it is
+// read every sample, and splitting it was a large share of what Azor allocated.
 func vmstat(text, key string) (float64, bool) {
-	for _, l := range strings.Split(text, "\n") {
-		if p := strings.Fields(l); len(p) == 2 && p[0] == key {
-			v, err := strconv.ParseFloat(p[1], 64)
-			return v, err == nil
+	for text != "" {
+		var l string
+		l, text, _ = strings.Cut(text, "\n")
+		v, ok := strings.CutPrefix(l, key)
+		if !ok || v == "" || (v[0] != ' ' && v[0] != '\t') {
+			continue
 		}
+		if v = strings.TrimSpace(v); v == "" || strings.ContainsAny(v, " \t") {
+			continue
+		}
+		n, err := strconv.ParseFloat(v, 64)
+		return n, err == nil
 	}
 	return 0, false
 }
@@ -536,12 +545,8 @@ func (s *sensors) readSwap(m map[string]float64, now time.Time) {
 	if found {
 		m["zram_data_mb"], m["zram_ram_mb"] = orig/(1<<20), used/(1<<20)
 	}
-	for _, l := range strings.Split(readStr(s.root+"/proc/stat"), "\n") {
-		if v, ok := strings.CutPrefix(l, "procs_blocked "); ok {
-			if n, err := strconv.ParseFloat(v, 64); err == nil {
-				m["blocked"] = n
-			}
-		}
+	if n, ok := vmstat(readStr(s.root+"/proc/stat"), "procs_blocked"); ok {
+		m["blocked"] = n
 	}
 }
 

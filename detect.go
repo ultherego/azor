@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -156,8 +158,16 @@ func userConfigs(home string, known map[string]bool) map[string][]string {
 // packages returns installed package names and the /etc files that pacman
 // itself marks as configuration.
 func packages(db string) (names map[string]bool, conf []string) {
+	names, conf, _ = readPackages(db)
+	return
+}
+
+// readPackages also tells if every package's file list could be read: a
+// package manager creates the folder of a package before it writes the list.
+func readPackages(db string) (names map[string]bool, conf []string, complete bool) {
 	names = map[string]bool{}
-	es, _ := os.ReadDir(db)
+	es, err := os.ReadDir(db)
+	complete = err == nil
 	for _, e := range es {
 		f := strings.Split(e.Name(), "-")
 		if len(f) < 3 {
@@ -170,15 +180,23 @@ func packages(db string) (names map[string]bool, conf []string) {
 				names[normal(part)] = true
 			}
 		}
-		conf = append(conf, backupList(filepath.Join(db, e.Name(), "files"))...)
+		out, ok := readBackup(filepath.Join(db, e.Name(), "files"))
+		complete = complete && ok
+		conf = append(conf, out...)
 	}
 	return
 }
 
 func backupList(path string) []string {
+	out, _ := readBackup(path)
+	return out
+}
+
+// readBackup also tells if the whole list could be read.
+func readBackup(path string) ([]string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer f.Close()
 	defer fadvise(f, 4)
@@ -186,19 +204,19 @@ func backupList(path string) []string {
 	// The section is at the end; skip the long file list of big packages.
 	if i, err := f.Stat(); err == nil && i.Size() > 16<<10 {
 		f.Seek(-16<<10, io.SeekEnd)
-		out, found, tail := backupSection(f)
-		if found || !tail {
-			return out
+		out, found, tail, err := backupSection(f)
+		if err != nil || found || !tail {
+			return out, err == nil
 		}
 		f.Seek(0, io.SeekStart) // the section is longer than that
 	}
-	out, _, _ := backupSection(f)
-	return out
+	out, _, _, err := backupSection(f)
+	return out, err == nil
 }
 
 // backupSection also tells if the header was seen and if the last line looks
 // like a part of the section (a path, a tab and a checksum).
-func backupSection(r io.Reader) (out []string, found, tail bool) {
+func backupSection(r io.Reader) (out []string, found, tail bool, err error) {
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		l := sc.Text()
@@ -214,7 +232,7 @@ func backupSection(r io.Reader) (out []string, found, tail bool) {
 			out = append(out, "/"+p)
 		}
 	}
-	return
+	return out, found, tail, sc.Err()
 }
 
 // configScan remembers what to look at; the targets are found again every few minutes.
@@ -227,14 +245,48 @@ type configScan struct {
 	last          map[string]string
 	noisy         map[string]int
 	day           string
+	pkgAt         time.Time       // when the package database last changed
+	pkgNames      map[string]bool // what packages() found then
+	pkgConf       []string
 }
 
 func newConfigScan() *configScan {
 	return &configScan{home: filepath.Dir(filepath.Dir(configPaths()[1])), db: "/var/lib/pacman/local", etc: "/etc", bins: []string{"/usr/bin", filepath.Join(os.Getenv("HOME"), ".local", "bin")}, noisy: map[string]int{}}
 }
 
+// pkgs reads the package database again only when it changed. Reading the
+// backup lists of every package was most of what Azor allocated; pacman adds
+// or removes a folder in the database for every install, upgrade or removal,
+// and that changes the folder's modification time. The lists are written
+// after their folders, which does not change that time, so a result is kept
+// only when pacman held no lock before and after the reading, the folder did
+// not change meanwhile and every list could be read.
+func (c *configScan) pkgs() (map[string]bool, []string) {
+	i, err := os.Stat(c.db)
+	if err != nil || c.pkgNames == nil || !i.ModTime().Equal(c.pkgAt) {
+		free := c.unlocked()
+		var complete bool
+		c.pkgNames, c.pkgConf, complete = readPackages(c.db)
+		c.pkgAt = time.Time{}
+		if j, err2 := os.Stat(c.db); err == nil && err2 == nil && j.ModTime().Equal(i.ModTime()) && complete && free && c.unlocked() {
+			c.pkgAt = i.ModTime()
+		}
+	}
+	names := make(map[string]bool, len(c.pkgNames))
+	for n := range c.pkgNames {
+		names[n] = true
+	}
+	return names, c.pkgConf
+}
+
+// unlocked tells that pacman's lock file is certainly absent.
+func (c *configScan) unlocked() bool {
+	_, err := os.Stat(filepath.Join(filepath.Dir(c.db), "db.lck"))
+	return errors.Is(err, fs.ErrNotExist)
+}
+
 func (c *configScan) discover(running []string) {
-	known, conf := packages(c.db)
+	known, conf := c.pkgs()
 	for _, n := range append(running, standard...) {
 		known[normal(n)] = true
 	}
