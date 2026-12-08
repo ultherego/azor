@@ -1775,6 +1775,24 @@ func TestTimerRunLine(t *testing.T) {
 	if l := eventLine(r); !strings.Contains(l, "TIMER  snapper-cleanup failed: exit-code") {
 		t.Fatal(l)
 	}
+
+	// Timers are read every few minutes: a run is listed when it started.
+	run := Record{T: 2000, Type: "event", Kind: "timer", Key: "borgmatic", Old: "ok", New: "ok", Val: 1640, Secs: 245}
+	other := Record{T: 1700, Type: "event", Kind: "fact", Key: "displays", Old: "2", New: "1"}
+	es := []Record{other, run}
+	sortEvents(es)
+	if es[0].Kind != "timer" {
+		t.Fatal("a run is placed when it started:", es)
+	}
+	if l := eventLine(run); !strings.HasPrefix(l, time.Unix(1640, 0).Format("01-02 15:04:05")+"  timer  borgmatic ran: ok, took 4m5s") {
+		t.Fatal(l)
+	}
+	for _, v := range []float64{0, 2100} { // no run time (older records), or one after it was noticed
+		run.Val = v
+		if l := eventLine(run); !strings.HasPrefix(l, time.Unix(2000, 0).Format("01-02 15:04:05")) {
+			t.Fatal(v, l)
+		}
+	}
 }
 
 func TestKernelFileRecordsAreCache(t *testing.T) {

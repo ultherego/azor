@@ -327,8 +327,11 @@ func (s *summary) print(w io.Writer) {
 // when is the time an event stands for. A program's start is noticed at a
 // process scan, up to a minute later, but the kernel says when it began.
 func when(r Record) int64 {
-	if r.Kind == "program" && r.New == "started" && r.Val > 0 {
+	switch {
+	case r.Kind == "program" && r.New == "started" && r.Val > 0:
 		return int64(r.Val)
+	case r.Kind == "timer" && r.Val > 0 && int64(r.Val) <= r.T:
+		return int64(r.Val) // when its timer started the run; Azor reads timers every few minutes
 	}
 	return r.T
 }
