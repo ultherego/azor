@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -2573,7 +2574,7 @@ func TestScreenOwnerAndShellsFromOtherLogins(t *testing.T) {
 	proc1("101", "100") // su's shell: its parent su is not the user's
 	proc1("102", "101") // a program in that shell
 	proc1("200", "1")   // the user's own login
-	if got := fmt.Sprint(foreignShells(cg, proc, uid)); got != "map[101:true]" {
+	if got, kids, _ := foreignShells(cg, proc, uid); fmt.Sprint(got, kids) != "map[101:true] map[102:true]" {
 		t.Fatal(got)
 	}
 
@@ -2582,13 +2583,13 @@ func TestScreenOwnerAndShellsFromOtherLogins(t *testing.T) {
 	t.Setenv("AZOR_TEST_PROC", proc)
 	seat("7", "user", uid)
 	l := newLogins()
-	if es := l.others(10); len(es) != 0 {
+	if es := l.others(10, nil, false); len(es) != 0 {
 		t.Fatal("the first read only takes what is there:", es)
 	}
 	seat("8", "user", uid+1)
 	os.RemoveAll(filepath.Join(proc, "101")) // the shell closed with its programs
 	os.RemoveAll(filepath.Join(proc, "102"))
-	es := l.others(20)
+	es := l.others(20, nil, false)
 	if len(es) != 2 || es[0].Kind != "seat" || es[0].Old != "you" || es[0].New != "another user" || es[1].Kind != "su" || es[1].New != "ended" {
 		t.Fatal(es)
 	}
@@ -2596,6 +2597,191 @@ func TestScreenOwnerAndShellsFromOtherLogins(t *testing.T) {
 		if line := eventLine(e); strings.Contains(line, "someone") || !longEvents[e.Kind] {
 			t.Fatal(line)
 		}
+	}
+}
+
+func TestShellsFromNewProcessesBetweenWalks(t *testing.T) {
+	uid := os.Getuid()
+	run, cg, proc := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("AZOR_TEST_RUN", run)
+	t.Setenv("AZOR_TEST_CGROUP", cg)
+	t.Setenv("AZOR_TEST_PROC", proc)
+	other := fmt.Sprintf("/user.slice/user-%d.slice/session-4.scope", uid+1)
+	own := fmt.Sprintf("/user.slice/user-%d.slice/app.scope", uid)
+	os.MkdirAll(filepath.Join(cg, other), 0o755)
+	os.MkdirAll(filepath.Join(cg, own), 0o755)
+	// A process of the user's (its /proc directory is the test's own), in a
+	// cgroup that only /proc/PID/cgroup tells: the walk does not find it.
+	proc1 := func(pid, ppid, cgroup string) {
+		os.MkdirAll(filepath.Join(proc, pid), 0o755)
+		os.WriteFile(filepath.Join(proc, pid, "stat"), []byte(pid+" (sh) S "+ppid+" 1 1"), 0o644)
+		os.WriteFile(filepath.Join(proc, pid, "cgroup"), []byte("0::"+cgroup+"\n"), 0o644)
+	}
+	kinds := func(es []Record) (s []string) {
+		for _, e := range es {
+			if e.Kind == "su" {
+				s = append(s, e.Key+" "+e.New)
+			}
+		}
+		return
+	}
+	l := newLogins()
+	if es := l.others(10, nil, true); len(es) != 0 {
+		t.Fatal("the first call walks and takes what is there:", es)
+	}
+	proc1("101", "100", other) // su's shell: its parent is not the user's
+	proc1("102", "101", other) // a program in that shell
+	proc1("103", "1", own)     // the user's own program
+	if got := kinds(l.others(12, []int{101, 102, 103}, true)); fmt.Sprint(got) != "[101 started]" {
+		t.Fatal("a new shell is found without a walk:", got)
+	}
+	if got := kinds(l.others(14, nil, true)); len(got) != 0 {
+		t.Fatal("a running shell stays:", got)
+	}
+	if got := kinds(l.others(15, nil, true)); len(got) != 0 {
+		t.Fatal("a running shell stays when it is no longer new:", got)
+	}
+	os.RemoveAll(filepath.Join(proc, "101")) // the shell ended; its program stays, now under init
+	proc1("102", "1", other)
+	if got := kinds(l.others(16, nil, true)); fmt.Sprint(got) != "[102 started 101 ended]" {
+		t.Fatal("its end is seen at the next sample, and its program is now a shell:", got)
+	}
+	os.RemoveAll(filepath.Join(proc, "102"))
+	if got := kinds(l.others(17, nil, true)); fmt.Sprint(got) != "[102 ended]" {
+		t.Fatal(got)
+	}
+	proc1("107", "1", own) // su's child before it is the user's: looked at again a sample later
+	if got := kinds(l.others(18, []int{107}, true)); len(got) != 0 {
+		t.Fatal(got)
+	}
+	proc1("107", "1", other)
+	if got := kinds(l.others(19, nil, true)); fmt.Sprint(got) != "[107 started]" {
+		t.Fatal("a new process is looked at twice:", got)
+	}
+	os.RemoveAll(filepath.Join(proc, "107"))
+	if got := kinds(l.others(20, nil, true)); fmt.Sprint(got) != "[107 ended]" {
+		t.Fatal(got)
+	}
+	// pkexec or su that asks for a password: root's until it takes the
+	// user's number in the same process, after its two looks.
+	procOwner = func(proc, pid string) int {
+		if pid == "108" {
+			return 0
+		}
+		return owner(proc, pid)
+	}
+	defer func() { procOwner = owner }()
+	proc1("108", "1", other)
+	for i, fresh := range [][]int{{108}, nil, nil} {
+		if got := kinds(l.others(int64(21+i), fresh, true)); len(got) != 0 {
+			t.Fatal(got)
+		}
+	}
+	procOwner = owner
+	if got := kinds(l.others(24, nil, true)); fmt.Sprint(got) != "[108 started]" {
+		t.Fatal("root's program in another login is followed until it is the user's:", got)
+	}
+	os.RemoveAll(filepath.Join(proc, "108"))
+	if got := kinds(l.others(25, nil, true)); fmt.Sprint(got) != "[108 ended]" {
+		t.Fatal(got)
+	}
+	proc1("104", "1", other) // a program that became the user's after it was looked at twice
+	os.WriteFile(filepath.Join(cg, other, "cgroup.procs"), []byte("104\n"), 0o644)
+	if got := kinds(l.others(26, nil, true)); len(got) != 0 {
+		t.Fatal("between walks only new processes are looked at:", got)
+	}
+	if got := kinds(l.others(16+shellWalk, nil, true)); fmt.Sprint(got) != "[104 started]" {
+		t.Fatal("the walk a minute later finds it:", got)
+	}
+	proc1("104", "1", own) // the number was taken by a new program of the user's own
+	if got := kinds(l.others(18+shellWalk, []int{104}, true)); fmt.Sprint(got) != "[104 ended]" {
+		t.Fatal("a reused number is looked at again:", got)
+	}
+	proc1("105", "1", other)
+	os.WriteFile(filepath.Join(cg, other, "cgroup.procs"), []byte("105\n"), 0o644)
+	os.MkdirAll(filepath.Join(cg, "user.slice", fmt.Sprintf("user-%d.slice", uid+2)), 0o755)
+	if got := kinds(l.others(20+shellWalk, nil, true)); fmt.Sprint(got) != "[105 started]" {
+		t.Fatal("a login of someone else walks at once:", got)
+	}
+	os.RemoveAll(filepath.Join(proc, "105"))
+	if got := kinds(l.others(22+shellWalk, nil, false)); fmt.Sprint(got) != "[105 ended]" {
+		t.Fatal("without a listing every call walks:", got)
+	}
+	proc1("106", "1", other)
+	os.WriteFile(filepath.Join(cg, other, "cgroup.procs"), []byte("106\n"), 0o644)
+	if got := kinds(l.others(24+shellWalk, nil, false)); fmt.Sprint(got) != "[106 started]" {
+		t.Fatal("without a listing every call walks:", got)
+	}
+	os.RemoveAll(filepath.Join(cg, "user.slice", fmt.Sprintf("user-%d.slice", uid+1)))
+	os.RemoveAll(filepath.Join(cg, "user.slice", fmt.Sprintf("user-%d.slice", uid+2)))
+	if got := kinds(l.others(26+shellWalk, []int{106}, true)); fmt.Sprint(got) != "[106 ended]" {
+		t.Fatal("with nobody else logged in there is nothing to look at:", got)
+	}
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{"0::" + other + "\n", true},
+		{"0::" + own + "\n", false},
+		{"0::/system.slice/x.service\n", false},
+		{"1:name=systemd:" + other + "\n0::/init.scope\n", false},
+		{"0::/user.slice/user-.slice/x\n", false},
+		{"0::/user.slice/user-5\n", false},
+		{"", false},
+	} {
+		if got := foreignCgroup(c.text, uid); got != c.want {
+			t.Fatalf("%q: %v", c.text, got)
+		}
+	}
+}
+
+func TestShellsFoundDeepInAnotherLoginsTree(t *testing.T) {
+	uid := os.Getuid()
+	cg, proc := t.TempDir(), t.TempDir()
+	user := filepath.Join(cg, "user.slice", fmt.Sprintf("user-%d.slice", uid+1))
+	deep := filepath.Join(user, "user@.service", "app.slice", "app-term.scope")
+	os.MkdirAll(deep, 0o755)
+	os.MkdirAll(filepath.Join(user, ".hidden.scope"), 0o755) // a directory, though its name starts with a dot
+	os.WriteFile(filepath.Join(user, ".hidden.scope", "cgroup.procs"), []byte("301\n"), 0o644)
+	os.WriteFile(filepath.Join(deep, "cgroup.procs"), []byte("300\n"), 0o644)
+	os.WriteFile(filepath.Join(user, "memory.max"), []byte("max\n"), 0o644) // files are not walked into
+	os.Symlink(deep, filepath.Join(user, "link.scope"))                     // nor links: the shell is found once
+	for _, pid := range []string{"300", "301"} {
+		os.MkdirAll(filepath.Join(proc, pid), 0o755)
+		os.WriteFile(filepath.Join(proc, pid, "stat"), []byte(pid+" (sh) S 1 1 1"), 0o644)
+	}
+	if got, kids, _ := foreignShells(cg, proc, uid); fmt.Sprint(got, kids) != "map[300:true 301:true] map[]" {
+		t.Fatal(got)
+	}
+	if got := fmt.Sprint(subdirs(user, nil)); got != "[.hidden.scope user@.service]" && got != "[user@.service .hidden.scope]" {
+		t.Fatal("only directories, without . and ..:", got)
+	}
+	deeper := filepath.Join(user, "nest.slice")
+	for i := 0; i < 40; i++ { // the other user may nest their own cgroups
+		deeper = filepath.Join(deeper, fmt.Sprintf("n%d", i))
+	}
+	os.MkdirAll(deeper, 0o755)
+	os.WriteFile(filepath.Join(deeper, "cgroup.procs"), []byte("302\n"), 0o644)
+	os.MkdirAll(filepath.Join(proc, "302"), 0o755)
+	os.WriteFile(filepath.Join(proc, "302", "stat"), []byte("302 (sh) S 1 1 1"), 0o644)
+	if got, _, _ := foreignShells(cg, proc, uid); !got["302"] {
+		t.Fatal("found however deep:", got)
+	}
+	procOwner = func(proc, pid string) int {
+		if pid == "302" {
+			return 0 // root's: su before it takes the user's number
+		}
+		return owner(proc, pid)
+	}
+	defer func() { procOwner = owner }()
+	if got, _, setuid := foreignShells(cg, proc, uid); got["302"] || !setuid["302"] {
+		t.Fatal("root's program is kept apart to look at again:", got, setuid)
+	}
+	if got := subdirs(filepath.Join(user, "memory.max"), nil); len(got) != 0 {
+		t.Fatal("a file has no subdirectories:", got)
+	}
+	if got := subdirs(filepath.Join(cg, "missing"), []string{"old"}); len(got) != 0 {
+		t.Fatal("a missing directory lists nothing:", got)
 	}
 }
 
@@ -2736,6 +2922,27 @@ func statLine(pid int, name string, utime, start uint64, rssPages int) string {
 	return fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 %d 0 0 0 20 0 1 0 %d 1000 %d 0", pid, name, utime, start, rssPages)
 }
 
+func TestProgramsCapNewReads(t *testing.T) {
+	r := t.TempDir()
+	put(t, r, map[string]string{"proc/stat": "cpu  1 2 3\nbtime 1000", "proc/meminfo": "MemTotal: 16000000 kB"})
+	g := newPrograms(r, nil, 0)
+	g.self = 9999
+	g.tick(2000) // the first is a full read
+	files := map[string]string{}
+	for pid := 1000; pid < 1000+maxNewReads+5; pid++ {
+		files[fmt.Sprintf("proc/%d/stat", pid)] = statLine(pid, "job", 0, 100000, 10)
+	}
+	put(t, r, files)
+	g.tick(2002)
+	if !g.capped || len(g.fresh) != maxNewReads {
+		t.Fatal("the cap is told:", g.capped, len(g.fresh))
+	}
+	g.tick(2004)
+	if g.capped || len(g.fresh) != 5 {
+		t.Fatal("the next listing reads the rest:", g.capped, len(g.fresh))
+	}
+}
+
 func TestPrograms(t *testing.T) {
 	r := t.TempDir()
 	gb := (1 << 30) / os.Getpagesize()
@@ -2761,10 +2968,20 @@ func TestPrograms(t *testing.T) {
 	if got := line(g.tick(2000)); got != "game started 1050 0|tool started 1080 0" {
 		t.Fatal(got)
 	}
+	freshIs := func(want string) {
+		t.Helper()
+		got := append([]int(nil), g.fresh...)
+		sort.Ints(got)
+		if fmt.Sprint(got) != want {
+			t.Fatalf("processes read for the first time: %v, want %s", got, want)
+		}
+	}
+	freshIs("[101 102 103 104 105]")
 	proc(103, "editor", 3000, 7000, 100) // half a thread since the first full read
 	if got := line(g.tick(2030)); got != "" {
 		t.Fatal("busy before a full minute:", got)
 	}
+	freshIs("[]") // each listing has its own
 	if got := line(g.tick(2060)); got != "editor started 1070 0" {
 		t.Fatal("busy program:", got)
 	}
@@ -2776,6 +2993,7 @@ func TestPrograms(t *testing.T) {
 	if got := line(g.tick(2070)); got != "newgame started 2065 0" {
 		t.Fatal("a new large program:", got)
 	}
+	freshIs("[106 107 108]")
 	proc(107, "encoder", 3100, 106800, 100)
 	if got := line(g.tick(2080)); got != "encoder started 2068 0" {
 		t.Fatal("a new busy program:", got)
@@ -2805,6 +3023,7 @@ func TestPrograms(t *testing.T) {
 	if got := line(g.scan(2090)); got != "encoder ended 2068 22|newgame ended 2065 25" {
 		t.Fatal(got)
 	}
+	freshIs("[107]") // a reused number is a new process
 	// A restart of Azor: what started before its last record is not new,
 	// but its end is. A large process is reported with its own start, not
 	// that of an older small process of the same name.

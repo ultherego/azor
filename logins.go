@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +29,10 @@ func runRoot() string {
 	return "/run"
 }
 
+// shellWalk is how often, in seconds, the other users' cgroups are walked
+// whole while someone else is logged in.
+const shellWalk = 60
+
 type logins struct {
 	names string          // the session names last read
 	mine  map[string]bool // the user's own sessions; nil until the first read
@@ -38,6 +40,11 @@ type logins struct {
 
 	seat   string          // who has the screen, as seatState says
 	shells map[string]bool // the user's shells in other users' logins; nil until the first read
+	kids   map[string]bool // the user's programs under those shells: one becomes a shell when its parent ends
+	slices string          // the other users' slices at the last read
+	walked int64           // when their cgroups were last walked
+	last   []int           // the processes new at the last call, looked at once more
+	setuid map[string]bool // root's programs in those logins (su, pkexec) that may become the user's
 }
 
 func newLogins() *logins { return &logins{names: "\x00"} } // the first check reads
@@ -188,39 +195,89 @@ func parent(proc, pid string) string {
 // foreignShells finds programs of uid started inside another user's login,
 // as su or sudo do: only the first of each tree, by process number. Other
 // users' cgroups are listed, their programs are not looked into.
-func foreignShells(cg, proc string, uid int) map[string]bool {
-	out := map[string]bool{}
-	es, err := os.ReadDir(cg + "/user.slice")
-	if err != nil {
-		return out
-	}
-	mine := "user-" + strconv.Itoa(uid) + ".slice"
-	for _, e := range es {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "user-") || e.Name() == mine {
-			continue
+func foreignShells(cg, proc string, uid int) (out, kids, setuid map[string]bool) {
+	out, kids, setuid = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	var walk func(dir string)
+	walk = func(dir string) {
+		for _, pid := range strings.Fields(readStr(dir + "/cgroup.procs")) {
+			if o := procOwner(proc, pid); o != uid {
+				if o == 0 {
+					setuid[pid] = true
+				}
+				continue
+			}
+			if pp := parent(proc, pid); pp != "" && procOwner(proc, pp) == uid {
+				kids[pid] = true // a child of a shell already counted
+				continue
+			}
+			out[pid] = true
 		}
-		filepath.WalkDir(cg+"/user.slice/"+e.Name(), func(p string, d fs.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			for _, pid := range strings.Fields(readStr(p + "/cgroup.procs")) {
-				if owner(proc, pid) != uid {
-					continue
-				}
-				if pp := parent(proc, pid); pp != "" && owner(proc, pp) == uid {
-					continue // a child of a shell already counted
-				}
-				out[pid] = true
-			}
-			return nil
-		})
+		for _, d := range subdirs(dir, nil) {
+			walk(dir + "/" + d)
+		}
 	}
-	return out
+	for _, u := range otherSlices(cg, uid) {
+		walk(cg + "/user.slice/" + u)
+	}
+	return
 }
 
+// otherSlices lists the cgroup slices of the users other than uid.
+func otherSlices(cg string, uid int) (out []string) {
+	mine := "user-" + strconv.Itoa(uid) + ".slice"
+	for _, u := range subdirs(cg+"/user.slice", nil) {
+		if strings.HasPrefix(u, "user-") && u != mine {
+			out = append(out, u)
+		}
+	}
+	return
+}
+
+// foreignCgroup tells whether /proc/PID/cgroup text places the process in
+// the slice of a user other than uid.
+func foreignCgroup(text string, uid int) bool {
+	for text != "" {
+		var l string
+		l, text, _ = strings.Cut(text, "\n")
+		if p, ok := strings.CutPrefix(l, "0::/user.slice/user-"); ok {
+			id, _, ok := strings.Cut(p, ".slice")
+			return ok && id != "" && id != strconv.Itoa(uid)
+		}
+	}
+	return false
+}
+
+// shellKind tells whether pid is a program of uid inside another user's
+// login: the first of its tree there (a shell), or one under it; or root's
+// there (setuid), which su or pkexec is until it takes the user's number.
+func shellKind(proc, pid string, uid int) (shell, kid, setuid bool) {
+	o := procOwner(proc, pid)
+	if o != uid && o != 0 || !foreignCgroup(readStr(proc+"/"+pid+"/cgroup"), uid) {
+		return false, false, false
+	}
+	if o != uid {
+		return false, false, true
+	}
+	if pp := parent(proc, pid); pp != "" && procOwner(proc, pp) == uid {
+		return false, true, false
+	}
+	return true, false, false
+}
+
+// procOwner is owner; tests set it to stand for root's programs.
+var procOwner = owner
+
 // others follows the screen's owner and the user's shells in other users'
-// logins. It runs every sample; it returns the events to store.
-func (l *logins) others(t int64) (out []Record) {
+// logins. It runs every sample, after the processes are listed; it returns
+// the events to store. fresh are the processes that listing read for the
+// first time, when listed: then only they are looked at (and once more at
+// the next sample, as su's child takes the user's number just after it
+// starts), with the shells and their programs found before; the other
+// users' cgroups are walked once a minute and when someone logs in or out,
+// for a program that became the user's later still. Without a listing
+// every sample walks them: a desktop's tree is hundreds of files, which
+// costs as much as the rest of Azor.
+func (l *logins) others(t int64, fresh []int, listed bool) (out []Record) {
 	uid := os.Getuid()
 	if s := seatState(runRoot(), uid); s != "" {
 		if l.seat != "" && s != l.seat {
@@ -228,7 +285,46 @@ func (l *logins) others(t int64) (out []Record) {
 		}
 		l.seat = s
 	}
-	cur := foreignShells(cgroupRoot(), procRoot(), uid)
+	cg, proc := cgroupRoot(), procRoot()
+	slices := strings.Join(otherSlices(cg, uid), " ")
+	cur, kids, setuid := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	switch {
+	case slices == "": // nobody else is logged in
+	case !listed || l.shells == nil || slices != l.slices || t-l.walked >= shellWalk || t < l.walked:
+		cur, kids, setuid = foreignShells(cg, proc, uid)
+		l.walked = t
+	default:
+		look := func(p string) {
+			if cur[p] || kids[p] || setuid[p] {
+				return
+			}
+			switch shell, kid, su := shellKind(proc, p, uid); {
+			case shell:
+				cur[p] = true
+			case kid:
+				kids[p] = true
+			case su:
+				setuid[p] = true
+			}
+		}
+		for _, pid := range fresh {
+			look(strconv.Itoa(pid))
+		}
+		for _, pid := range l.last {
+			look(strconv.Itoa(pid))
+		}
+		for p := range l.shells { // still there; a reused number is looked at as a new one
+			look(p)
+		}
+		for p := range l.kids { // a program whose shell ended is now one
+			look(p)
+		}
+		for p := range l.setuid { // root's, until it takes the user's number
+			look(p)
+		}
+	}
+	l.last = append(l.last[:0], fresh...)
+	l.slices, l.kids, l.setuid = slices, kids, setuid
 	if l.shells != nil {
 		for _, p := range sortedKeys(cur) {
 			if !l.shells[p] {

@@ -109,6 +109,8 @@ type programs struct {
 	gen        uint32
 	buf        []byte
 	ids        []string   // reused for each listing
+	fresh      []int      // processes the last listing read for the first time
+	capped     bool       // the last listing left new processes for the next
 	ps         []procInfo // reused for each full read
 }
 
@@ -254,6 +256,7 @@ func (g *programs) see(id string, pid int, now int64) (procInfo, uint64, bool) {
 	if e == nil {
 		e = &procEntry{start: st, skip: rss <= 0 || pid == g.self || parentOf(line) == g.self}
 		g.known[pid] = e
+		g.fresh = append(g.fresh, pid)
 	}
 	e.gen = g.gen
 	if rss <= 0 {
@@ -365,6 +368,7 @@ func (g *programs) tick(now int64) []Record {
 				continue // older: read at the next full read
 			}
 		} else if reads++; reads > maxNewReads {
+			g.capped = true
 			continue // many new processes at once: the next sample reads the rest
 		}
 		if p, _, ok := g.see(id, pid, now); ok {
@@ -377,6 +381,7 @@ func (g *programs) tick(now int64) []Record {
 
 func (g *programs) listed(now int64) {
 	g.gen++
+	g.fresh, g.capped = g.fresh[:0], false
 	g.followClock(now) // first: the last listing's time moves with a clock set
 	g.exact = g.lastRead > 0 && now >= g.lastRead && now-g.lastRead <= g.pause
 	g.lastRead = now

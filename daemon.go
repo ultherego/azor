@@ -388,8 +388,7 @@ func runDaemon() error {
 		lg = newLogins()
 	}
 	// sessions runs every sample: a directory listing, loginctl only when it
-	// changed, so that a logout is seen within seconds; the seat file, and
-	// other users' cgroups only while someone else is logged in.
+	// changed, so that a logout is seen within seconds.
 	// sessionEnd is the last time the user's desktop or a login of theirs
 	// ended, or the screen went to someone else: services failing just after
 	// it most likely went with it.
@@ -406,7 +405,19 @@ func runDaemon() error {
 		for _, s := range began {
 			store(Record{T: t.Unix(), Type: "event", Kind: "login", Key: s, New: "started"})
 		}
-		for _, e := range lg.others(t.Unix()) { // the screen and shells from other logins
+	}
+	// others runs every sample after the processes are listed: a new
+	// program is looked at while it still runs.
+	others := func(t time.Time) {
+		if lg == nil {
+			return
+		}
+		var fresh []int
+		if progs != nil {
+			fresh = progs.fresh
+		}
+		// With new processes left unread, the listing does not have them all.
+		for _, e := range lg.others(t.Unix(), fresh, progs != nil && !progs.capped) { // the screen and shells from other logins
 			if e.Kind == "seat" && e.Old == "you" {
 				sessionEnd = t.Unix()
 			}
@@ -618,6 +629,7 @@ func runDaemon() error {
 	slow(now)
 	devices(now)
 	sessions(now)
+	others(now)
 	store(Record{T: now.Unix(), Type: "facts", Facts: st.Facts})
 	tk := time.NewTicker(cfg.Sample)
 	defer tk.Stop()
@@ -669,6 +681,7 @@ func runDaemon() error {
 				store(e)
 			}
 		}
+		others(now)
 		if d > gapAfter || slept > 0 {
 			if slept == 0 || d-slept > gapAfter { // a pause the suspend does not explain
 				store(Record{T: now.Unix(), Type: "event", Kind: "gap", Key: "paused", Secs: int64((d - slept).Seconds())})

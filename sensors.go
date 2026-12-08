@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -82,6 +83,56 @@ func dirNames(dir string, names []string) []string {
 			return names
 		}
 		_, _, names = syscall.ParseDirent((*bp)[:n], -1, names)
+	}
+}
+
+// subdirs lists the directories in dir into names (reused). The type comes
+// with each entry (linux_dirent64), so files are skipped without a stat or
+// an allocation; only a filesystem that gives no type is asked with lstat.
+func subdirs(dir string, names []string) []string {
+	names = names[:0]
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return names
+	}
+	defer syscall.Close(fd)
+	bp := direntBufs.Get().(*[]byte)
+	defer direntBufs.Put(bp)
+	for {
+		n, err := syscall.ReadDirent(fd, *bp)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil || n <= 0 {
+			return names
+		}
+		// ino (8), off (8), reclen (2), type (1), then the name, NUL-ended
+		for b := (*bp)[:n]; len(b) > 19; {
+			size := int(binary.NativeEndian.Uint16(b[16:18]))
+			if size <= 19 || size > len(b) {
+				return names
+			}
+			typ, name := b[18], b[19:size]
+			b = b[size:]
+			for i, c := range name {
+				if c == 0 {
+					name = name[:i]
+					break
+				}
+			}
+			if len(name) == 0 || name[0] == '.' && (len(name) == 1 || len(name) == 2 && name[1] == '.') {
+				continue
+			}
+			switch typ {
+			case syscall.DT_DIR:
+				names = append(names, string(name))
+			case syscall.DT_UNKNOWN:
+				var st syscall.Stat_t
+				if syscall.Lstat(dir+"/"+string(name), &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+					names = append(names, string(name))
+				}
+			}
+		}
 	}
 }
 
