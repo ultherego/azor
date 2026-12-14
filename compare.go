@@ -229,6 +229,7 @@ func cmdProblems(w io.Writer, args []string) error {
 	var resumes []int64
 	var desk []int64
 	var snaps []Record
+	kernel := map[string]int{} // "subject: what" from kernel messages
 	if err := loadAll(dataDir(), from, to, func(r Record) {
 		switch {
 		case r.Type == "snapshot":
@@ -276,6 +277,8 @@ func cmdProblems(w io.Writer, args []string) error {
 			logouts = append(logouts, r.T)
 		case r.Kind == "unexpected_boot" || r.Kind == "interrupted" || r.Kind == "lost" || r.Kind == "boot":
 			counts[r.Kind]++
+		case r.Kind == "kernel" && r.New != kernelOther: // errors of no known kind: in azor events only
+			kernel[safeName(r.Key)+": "+safeName(r.New)] += int(max(r.Secs, 1))
 		}
 	}); err != nil {
 		return err
@@ -358,6 +361,16 @@ func cmdProblems(w io.Writer, args []string) error {
 	}
 	for _, g := range groups {
 		fmt.Fprintln(w, g)
+	}
+	ks := sortedKeys(kernel)
+	sort.SliceStable(ks, func(a, b int) bool { return kernel[ks[a]] > kernel[ks[b]] })
+	for i, k := range ks {
+		if i == 10 {
+			fmt.Fprintf(w, "  kernel: %d other kinds (azor events)\n", len(ks)-10)
+			break
+		}
+		any = true
+		fmt.Fprintf(w, "  kernel %s %dx\n", k, kernel[k])
 	}
 	if n := counts["unexpected_boot"]; n > 0 {
 		any = true

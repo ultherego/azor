@@ -301,9 +301,29 @@ func runDaemon() error {
 	}
 	// saveRun keeps how far this run got, with what the next start in this
 	// boot needs.
+	// klog reads the kernel's messages from where the last run in this boot
+	// stopped; in a new boot from its start, so errors during boot count too.
+	var klog *kernelLog
+	if cfg.on("journal") {
+		switch {
+		case known && prev.Boot == cur.Boot && prev.Kernel != "":
+			klog = newKernelLog(prev.Kernel, 0)
+			klog.floor = prev.Last
+		case known && prev.Boot == cur.Boot:
+			klog = newKernelLog("", max(prev.Last, 1))
+		default:
+			klog = newKernelLog("", 0)
+			if known && prev.Kernel != "" && prev.Boot != "" { // what the last boot logged after the last read
+				klog.prevBoot, klog.prevCursor = strings.ReplaceAll(prev.Boot, "-", ""), prev.Kernel
+			}
+		}
+	}
 	saveRun := func() {
 		if progs != nil {
 			cur.Minutes = progs.startMinutes()
+		}
+		if klog != nil {
+			cur.Kernel = klog.cursor
 		}
 		saveSession(dir, cur)
 	}
@@ -346,6 +366,8 @@ func runDaemon() error {
 		}
 	}
 	var usbIDs map[string]string     // bus/device numbers per USB name, to see reconnects
+	var btIDs map[string]string      // Bluetooth link handles per adapter, the same for links
+	resumed := false                 // this sample follows a suspend: links are made anew
 	var linkChanges map[string]int64 // carrier changes per link, to see drops between reads
 	// devices runs every sample: a few small sysfs reads, so that a device or
 	// link that drops for seconds is seen; a reconnect between two reads shows
@@ -372,11 +394,20 @@ func runDaemon() error {
 			}
 		}
 		linkChanges = carrier
+		bt, handles := bluetooth("")
+		prevBT, knownBT := seen["bluetooth"]
+		change("bluetooth", bt, t)
+		if knownBT && btIDs != nil && !resumed {
+			for _, k := range btReconnects(prevBT, btIDs, bt, handles) {
+				store(Record{T: t.Unix(), Type: "event", Kind: "bluetooth", Key: k, Old: bt[k], New: bt[k]})
+			}
+		}
+		btIDs = handles
 	}
 	var timersAt time.Time
 	var unknownSave []string
 	units := map[string]map[string]string{}
-	var unknownTimers, unknownUnits, unknownWatched []string
+	var unknownTimers, unknownUnits, unknownWatched, unknownKernel []string
 	factsRebased := false
 	desktopAt := now
 	var hl *health
@@ -433,6 +464,18 @@ func runDaemon() error {
 			es, st.Problems = hl.run(t)
 			for _, e := range es {
 				store(e)
+			}
+		}
+		if klog != nil {
+			es, ok := klog.read(t.Unix())
+			for _, e := range es {
+				store(e)
+			}
+			unknownKernel = nil
+			if !ok {
+				unknownKernel = []string{"kernel messages"}
+			} else if a, found := (&health{}).journalAccess(); found && a != "readable" {
+				unknownKernel = []string{"kernel messages (system journal not readable)"}
 			}
 		}
 		if cfg.on("timers") && time.Since(timersAt) >= 5*time.Minute {
@@ -566,7 +609,7 @@ func runDaemon() error {
 			}
 			change("unit", f, t)
 		}
-		st.Unknown = append(append(append(append([]string{}, unknownUnits...), unknownTimers...), unknownWatched...), unknownSave...)
+		st.Unknown = append(append(append(append(append([]string{}, unknownUnits...), unknownTimers...), unknownWatched...), unknownSave...), unknownKernel...)
 		if cfg.on("files") {
 			change("file", fileMarks(cfg.WatchFiles), t)
 			if time.Since(conf.found) > 10*time.Minute {
@@ -585,6 +628,9 @@ func runDaemon() error {
 				if dt != nil {
 					dt.versions = nil
 				}
+			}
+			if fp, found := flatpaks("", os.Getenv("HOME")); found {
+				change("flatpak", fp, t)
 			}
 		}
 	}
@@ -627,16 +673,24 @@ func runDaemon() error {
 		}
 	}
 	slow(now)
+	saveRun() // the kernel messages read now are not read again after a crash
 	devices(now)
 	sessions(now)
 	others(now)
 	store(Record{T: now.Unix(), Type: "facts", Facts: st.Facts})
+	lastMono := monoMillis() // the monotonic clock at the last sample, before any suspend
 	tk := time.NewTicker(cfg.Sample)
 	defer tk.Stop()
 	for {
 		select {
 		case <-stop:
 			os.Remove(stateFile())
+			if klog != nil { // up to the last moment: what came before a shutdown
+				es, _ := klog.read(time.Now().Unix())
+				for _, e := range es {
+					store(e)
+				}
+			}
 			cur.Last, cur.Stopped, cur.Shutdown = time.Now().Unix(), true, shuttingDown()
 			kind, why := "stop", ""
 			if cur.Shutdown {
@@ -652,9 +706,16 @@ func runDaemon() error {
 		// Round(0) drops the monotonic clock, which stops during suspend.
 		now = time.Now().Round(0)
 		slept, step := sleep.read()
+		resumed = slept > 0
+		mono := monoMillis()
 		if slept > 0 { // the boot clock went on while the monotonic one stood still
-			store(Record{T: now.Unix(), Type: "event", Kind: "suspend", Secs: int64(slept.Round(time.Second).Seconds())})
+			e := Record{T: now.Unix(), Type: "event", Kind: "suspend", Secs: int64(slept.Round(time.Second).Seconds())}
+			if cfg.on("devices") { // what woke it: read now, before the next suspend
+				e.New = wakeReason("", lastMono, mono)
+			}
+			store(e)
 		}
+		lastMono = mono
 		d := now.Sub(lastTick.Round(0)) // by the wall clock
 		if step != 0 {
 			// Every time kept moves with the clock: each interval keeps its

@@ -26,6 +26,9 @@ type runInfo struct {
 	// Minutes keeps, for each process name, the recent minutes one started
 	// in, so that a restart of Azor in the same boot still knows routine names.
 	Minutes map[string][]int64 `json:"minutes,omitempty"`
+	// Kernel is the journal cursor of the last kernel message read, so that a
+	// restart in the same boot goes on from there.
+	Kernel string `json:"kernel,omitempty"`
 }
 
 // procRoot can point tests at a fake /proc: the boot id, the boot clock, and

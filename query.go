@@ -332,6 +332,8 @@ func when(r Record) int64 {
 		return int64(r.Val)
 	case r.Kind == "timer" && r.Val > 0 && int64(r.Val) <= r.T:
 		return int64(r.Val) // when its timer started the run; Azor reads timers every few minutes
+	case r.Kind == "kernel" && r.Val > 0 && int64(r.Val) <= r.T:
+		return int64(r.Val) // the kernel's own time; Azor reads its messages once a minute
 	}
 	return r.T
 }
@@ -483,7 +485,30 @@ func eventLine(r Record) string {
 	case "interrupted":
 		return fmt.Sprintf("%s  INTR   Azor ended without stopping; no data for the previous %s", at, fmtSecs(r.Secs))
 	case "suspend":
+		if r.New != "" {
+			return fmt.Sprintf("%s  sleep  resumed after %s suspended (wake: %s)", at, fmtSecs(r.Secs), r.New)
+		}
 		return fmt.Sprintf("%s  sleep  resumed after %s suspended", at, fmtSecs(r.Secs))
+	case "kernel":
+		return fmt.Sprintf("%s  kernel %s: %s%s", at, r.Key, r.New, times(r.Secs))
+	case "flatpak":
+		switch {
+		case r.Old == "":
+			return fmt.Sprintf("%s  flatpak %s installed", at, r.Key)
+		case r.New == "":
+			return fmt.Sprintf("%s  flatpak %s removed", at, r.Key)
+		}
+		return fmt.Sprintf("%s  flatpak %s updated (%s -> %s)", at, r.Key, r.Old, r.New)
+	case "bluetooth":
+		switch {
+		case r.Old == "":
+			return fmt.Sprintf("%s  bt     adapter %s appeared: %s", at, r.Key, r.New)
+		case r.New == "":
+			return fmt.Sprintf("%s  bt     adapter %s gone (was %s)", at, r.Key, r.Old)
+		case r.Old == r.New:
+			return fmt.Sprintf("%s  bt     %s: a link was made anew between reads (a device reconnected or reopened an audio channel), now %s", at, r.Key, r.New)
+		}
+		return fmt.Sprintf("%s  bt     %s: %s -> %s", at, r.Key, r.Old, r.New)
 	}
 	return at + "  " + r.Kind
 }
@@ -1203,7 +1228,8 @@ func brief(s State, now time.Time, events func(time.Time, func(Record)) error) s
 	}
 	last, count := map[string]Record{}, map[string]int{}
 	if err := events(now, func(r Record) {
-		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" || r.Kind == "context" || r.Kind == "clock" {
+		if r.Type != "event" || r.Kind == "start" || r.Kind == "clear" || r.Kind == "stop" || r.Kind == "shutdown" || r.Kind == "program" || r.Kind == "context" || r.Kind == "clock" ||
+			r.Kind == "kernel" && r.New == kernelOther { // errors of no known kind: in azor events only
 			return
 		}
 		k := r.Kind + " " + r.Key
@@ -1318,6 +1344,26 @@ func briefEvent(r Record, now time.Time) string {
 		return fmt.Sprintf("%s Azor was interrupted (no data for %s)", at, fmtSecs(r.Secs))
 	case "suspend":
 		return fmt.Sprintf("%s resumed after %s suspended", at, fmtSecs(r.Secs))
+	case "kernel":
+		return fmt.Sprintf("%s kernel %s: %s", at, cut(r.Key), cut(r.New))
+	case "flatpak":
+		switch {
+		case r.Old == "":
+			return at + " flatpak " + cut(r.Key) + " installed"
+		case r.New == "":
+			return at + " flatpak " + cut(r.Key) + " removed"
+		}
+		return at + " flatpak " + cut(r.Key) + " updated"
+	case "bluetooth":
+		switch {
+		case r.Old == "":
+			return at + " Bluetooth adapter " + cut(r.Key) + " appeared"
+		case r.New == "":
+			return at + " Bluetooth adapter " + cut(r.Key) + " gone"
+		case r.Old == r.New:
+			return at + " Bluetooth " + cut(r.Key) + " link made anew"
+		}
+		return fmt.Sprintf("%s Bluetooth %s %s -> %s", at, cut(r.Key), cut(r.Old), cut(r.New))
 	case "unit":
 		if r.New == "" {
 			return at + " " + cut(r.Key) + " recovered"
@@ -1375,4 +1421,12 @@ func cmdFiles(w io.Writer) error {
 		fmt.Fprintln(w, clean(short(p)))
 	}
 	return nil
+}
+
+// times tells how often a kernel message came within one read.
+func times(n int64) string {
+	if n > 1 {
+		return fmt.Sprintf(" (%d times)", n)
+	}
+	return ""
 }
