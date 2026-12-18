@@ -65,7 +65,7 @@ Motherboard fans, SATA disk temperatures and disk health (SMART) need a package 
 
 ### Desktop notifications (optional)
 
-Off by default. `azor notify on` makes the recorder show a desktop notification when an alert starts (the same alert at most once in 10 minutes); `azor notify off` stops it, `azor notify test` sends a test. Needs `notify-send` (libnotify).
+Off by default. `azor notify on` makes the recorder show a desktop notification when an alert starts (the same alert at most once in 10 minutes); `azor notify problems` also shows one when a service or a scheduled job fails, a program crashes or is killed for lack of memory, or the kernel reports a disk or GPU failure (the same problem at most once in 6 hours; not what happened before the recorder started or while the computer shuts down). `azor notify off` stops it, `azor notify test` sends a test. Needs `notify-send` (libnotify).
 
 ## Security
 

@@ -28,9 +28,9 @@ Azor is a small daemon that records the computer's state every few seconds, also
 | the same views as JSON | `azor json now`, `azor json events 24h`, `azor json snapshots`, `azor json timers`, `azor json health` |
 | what this computer can measure | `azor hardware` |
 | sources that are off until the user installs or enables them as root (motherboard fans, SATA disk temperatures, smartd), with the install and enable commands | `azor docs` |
-| is Azor itself working, how much disk its history uses | `azor status`, `systemctl --user status azor` |
+| is Azor itself working, how much disk its history uses, how much CPU and memory Azor itself costs (since its start and by hour) | `azor status`, `systemctl --user status azor` |
 | settings in use, configuration files it watches | `azor config`, `azor files` |
-| whether alerts also show as desktop notifications (off by default; switch with `azor notify on\|off` only when the user asks) | `azor notify` |
+| whether alerts (`on`), or alerts and failures (`problems`: failed services and scheduled jobs, crashes, disk and GPU errors), also show as desktop notifications (off by default; switch with `azor notify on\|problems\|off` only when the user asks) | `azor notify` |
 | raw records (may name programs and files; ask before sharing them) | `azor export 1h` |
 
 Spans: `azor snapshots` defaults to 7 days, `azor problems` to 30, and `azor events`, `peaks` and every `azor json` view to 24 hours; always pass a span (`azor json snapshots 7d`): an empty list without one does not mean there were none.
@@ -79,6 +79,7 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 
 ### The state now (`azor`)
 - `State at HH:MM:SS (N ago)` is the age of the newest reading. With `WARNING: state is stale, the daemon may have stopped` the numbers are old: check `azor status` and `systemctl --user status azor` first.
+- `azor status`: `cost` is the daemon process and the CPU of the programs it ran (time asleep counts as running time, and the first minutes after a start cost more); `cost per hour` is its whole service, so its memory is a little higher than the process. Compare hours with hours, not with `cost`.
 - `load average 1m` has no unit (runnable tasks). `zram data` is what was swapped to zram, `zram RAM use` its compressed size. `video engine` is GPU video decode/encode load. A disk's `busy` is the share of time it had I/O in flight.
 - The `Desktop` block repeats desktop parts that also appear under `User services`: do not add them up. A leading `-` in a name means it runs inside the display server's unit.
 - User services named `app-<launcher>-<app>` (for example `app-flatpak-…`) are programs started from that launcher; their use belongs to the app, not to the launcher.

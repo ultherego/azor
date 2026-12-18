@@ -29,6 +29,7 @@ type Config struct {
 	GPU                                              string // auto, off or a PCI slot
 	Alerts                                           map[string]float64
 	Notify                                           bool // desktop notifications for alerts
+	NotifyProblems                                   bool // and for problems: failed services, crashes, disk and GPU errors
 }
 
 func defaults() Config {
@@ -167,9 +168,11 @@ func (c *Config) set(k, v string) bool {
 	case "notify":
 		switch v {
 		case "alerts":
-			c.Notify = true
+			c.Notify, c.NotifyProblems = true, false
+		case "problems":
+			c.Notify, c.NotifyProblems = true, true
 		case "off":
-			c.Notify = false
+			c.Notify, c.NotifyProblems = false, false
 		default:
 			return false
 		}
@@ -280,6 +283,9 @@ func cmdConfig(w io.Writer) error {
 	notify := "off"
 	if c.Notify {
 		notify = "alerts"
+	}
+	if c.NotifyProblems {
+		notify = "problems"
 	}
 	fmt.Fprintf(w, "notify = %s\n", notify)
 	var ks []string

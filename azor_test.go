@@ -158,7 +158,7 @@ func TestClockSetBack(t *testing.T) {
 	// A notification is repeated after its interval by the new clock.
 	var shown []string
 	old := sendNotify
-	sendNotify = func(title, body string) error { shown = append(shown, body); return nil }
+	sendNotify = func(_, title, body string) error { shown = append(shown, body); return nil }
 	t.Cleanup(func() { sendNotify = old })
 	n := alertNotifier{}
 	n.alert(Record{T: 100000, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 91}, true)
@@ -683,6 +683,65 @@ func TestLocks(t *testing.T) {
 	defer l.Close()
 	if s := waylandServers(filepath.Dir(p)); len(s) != 1 || s[0].owner.PID != os.Getpid() {
 		t.Fatal(s)
+	}
+}
+
+func TestOwnCost(t *testing.T) {
+	r, d := t.TempDir(), t.TempDir()
+	put(t, d, map[string]string{"lock": ""})
+	var st syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(d, "lock"), &st); err != nil {
+		t.Fatal(err)
+	}
+	stat := func(name string) string {
+		return "42 (" + name + ") S 1 42 42 0 -1 0 0 0 0 0 100 50 30 20 30 10 8 0 10000 900 3000 18446744073709551615 0 0"
+	}
+	put(t, r, map[string]string{
+		"proc/locks":     fmt.Sprintf("1: FLOCK  ADVISORY  WRITE 41 00:2a:%d 0 EOF\n2: FLOCK  ADVISORY  WRITE 42 00:2b:%d 0 EOF", st.Ino+1, st.Ino),
+		"proc/42/stat":   stat("azor"),
+		"proc/42/status": "Name:\tazor\nVmHWM:\t   20480 kB\nVmRSS:\t   15360 kB",
+		"proc/uptime":    "500.00 900.00",
+	})
+	if pid := daemonPID(r, d); pid != 42 {
+		t.Fatal(pid)
+	}
+	// 2 s of CPU (children included) in the 400 s since the start at 100 s
+	if s := daemonCost(r, 42); s != "CPU 0.50% of one thread on average since the daemon started 6m40s ago, memory 15.0 MB now, 20.0 MB at most" {
+		t.Fatal(s)
+	}
+	put(t, r, map[string]string{"proc/42/stat": stat("other")})
+	if pid := daemonPID(r, d); pid != 0 {
+		t.Fatal("another program:", pid)
+	}
+	if s := daemonCost(r, 43); s != "" {
+		t.Fatal(s)
+	}
+
+	now := time.Date(2030, 1, 2, 12, 30, 0, 0, time.Local)
+	add := func(at time.Time, services ...proc) {
+		if err := appendRecord(d, Record{T: at.Unix(), Type: "procs", MemDef: 3, Services: services}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := proc{Name: "other", CPU: 90, MB: 900}
+	add(now.Add(-9*time.Hour), proc{Name: "azor", CPU: 9, MB: 99}) // too old
+	add(now.Add(-2*time.Hour), other, proc{Name: "azor", MB: 10})
+	add(now.Add(-2*time.Hour+time.Minute), other, proc{Name: "azor", CPU: 1, MB: 20})
+	appendRecord(d, Record{T: now.Add(-2*time.Hour + time.Minute).Unix(), Type: "procs", Desktop: []proc{other}})
+	for i := range 3 { // left out of most lists: only its peak is there
+		add(now.Add(-time.Hour+time.Duration(i)*time.Minute), other)
+	}
+	add(now.Add(-time.Hour+5*time.Minute), other, proc{Name: "azor", CPU: 50, MB: 50})
+	add(now, proc{Name: "azor", CPU: 0.3, MB: 15})
+	var w bytes.Buffer
+	if err := ownCost(&w, d, now); err != nil {
+		t.Fatal(err)
+	}
+	want := "cost per hour, whole service with the programs it runs:\n" +
+		"  01-02 10:00  CPU 0.50%  memory 15.0 MB, at most 20.0 MB  (readings: 2)\n" +
+		"  01-02 12:00  CPU 0.30%  memory 15.0 MB, at most 15.0 MB  (readings: 1)\n"
+	if w.String() != want {
+		t.Fatalf("%s", w.String())
 	}
 }
 
@@ -2496,7 +2555,7 @@ func TestProblemsLeaveOutFailuresAtALogoutWithLingering(t *testing.T) {
 func TestNotifyShowsEachAlertOnceInAWhile(t *testing.T) {
 	var got []string
 	old := sendNotify
-	sendNotify = func(title, body string) error { got = append(got, title+" | "+body); return nil }
+	sendNotify = func(_, title, body string) error { got = append(got, title+" | "+body); return nil }
 	t.Cleanup(func() { sendNotify = old })
 	n := alertNotifier{}
 	at := time.Date(2026, 3, 10, 12, 0, 0, 0, time.Local).Unix()
@@ -2507,6 +2566,65 @@ func TestNotifyShowsEachAlertOnceInAWhile(t *testing.T) {
 	n.alert(Record{T: at + 11*60, Type: "event", Kind: "alert", Key: "cpu_temp", Val: 93}, true) // later again
 	if len(got) != 3 || !strings.HasPrefix(got[0], "Azor: ") || !strings.Contains(got[0], "91.0") || !strings.Contains(got[2], "93.0") {
 		t.Fatal(got)
+	}
+}
+
+func TestNotifyProblems(t *testing.T) {
+	var got []string
+	oldSend, oldEnding := sendNotify, endingNow
+	ending := false
+	sendNotify = func(urgency, title, body string) error {
+		got = append(got, urgency+" | "+title+" | "+body)
+		return nil
+	}
+	endingNow = func() bool { return ending }
+	t.Cleanup(func() { sendNotify, endingNow = oldSend, oldEnding })
+	at := time.Date(2026, 3, 10, 12, 0, 0, 0, time.Local).Unix()
+	ev := func(after int64, kind, key, what string) Record {
+		return Record{T: at + after, Type: "event", Kind: kind, Key: key, New: what}
+	}
+	n := alertNotifier{}
+	n.problems([]Record{
+		ev(0, "unit", "a.service", unitStopped),
+		ev(0, "unit", "b.service", unitSession),
+		ev(0, "unit", "c.service", ""), // recovered
+		ev(0, "timer", "d", "ok"),
+		ev(0, "kernel", "kernel", kernelOther),
+		ev(0, "kernel", "USB port 1-1", "device did not start (enumeration error)"),
+		ev(0, "kernel", "Bluetooth hci0", "adapter error"),
+		ev(0, "kernel", "Bluetooth hci0", "adapter hardware error"),
+		ev(0, "kernel", "SATA port 1", "link error or reset"),
+		ev(0, "kernel", "CPU", "clock lowered: too hot"),
+		ev(0, "health", "disk_health", "smartd runs, no warnings this boot"),
+		ev(0, "health", "reboot", "not needed"),
+	}, true)
+	if len(got) != 0 {
+		t.Fatal("not problems:", got)
+	}
+	n.problems([]Record{ev(0, "timer", "user job", "failed: exit-code")}, true)
+	n.problems([]Record{ev(60, "unit", "job.service", unitFailed)}, true)               // the same failure
+	n.problems([]Record{ev(5*3600, "timer", "user job", "failed: exit-code")}, true)    // too soon
+	n.problems([]Record{ev(6*3600+60, "timer", "user job", "failed: exit-code")}, true) // later again
+	if len(got) != 2 || got[0] != "critical | Azor: 1 problem | scheduled job failed: job (12:00). Details: azor events 1h" {
+		t.Fatal(got)
+	}
+	got = nil
+	crash := ev(120, "kernel", "game", "crashed (segfault)")
+	crash.Val = float64(at + 60) // when it happened, not when it was read
+	n.problems([]Record{crash,
+		ev(120, "kernel", "amdgpu", "GPU reset (process game)"),
+		ev(120, "kernel", "Example Disk", "I/O error"),
+		ev(120, "kernel", "Example Disk", "critical target error"),
+		ev(120, "kernel", "tool", "killed: out of memory"),
+		ev(120, "health", "disk_health", "warnings: 1"),
+	}, true)
+	if len(got) != 1 || !strings.Contains(got[0], "6 problems | game: crashed (segfault); amdgpu: GPU reset (process game); ") || !strings.Contains(got[0], "; and 2 more (12:01)") {
+		t.Fatal(got)
+	}
+	got, ending = nil, true
+	n.problems([]Record{ev(0, "kernel", "other", "crashed (trap int3)")}, true)
+	if len(got) != 0 {
+		t.Fatal("shown while shutting down:", got)
 	}
 }
 
@@ -2523,6 +2641,15 @@ func TestNotifyIsOffByDefaultAndSwitchedInTheUserFile(t *testing.T) {
 	}
 	if c, warn := loadConfig(); !c.Notify || len(warn) > 0 {
 		t.Fatal("on did not switch it on", warn)
+	}
+	if c, _ := loadConfig(); c.NotifyProblems {
+		t.Fatal("on is for alerts only")
+	}
+	if err := cmdNotify(&w, []string{"problems"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, warn := loadConfig(); !c.Notify || !c.NotifyProblems || len(warn) > 0 {
+		t.Fatal("problems did not switch it on", warn)
 	}
 	p := filepath.Join(cfgHome, "azor", "azor.conf")
 	os.WriteFile(p, []byte("top = 3\nnotify = alerts\n# notify = off is only a comment\nnotify = alerts\n"), 0o644)

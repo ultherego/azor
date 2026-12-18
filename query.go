@@ -1098,6 +1098,9 @@ func cmdStatus(w io.Writer) error {
 	if size+long > limit {
 		fmt.Fprintln(w, "OVER THE DISK LIMIT: today's file alone is too large, or the daemon has not trimmed yet; raise max_disk or lower the sampling")
 	}
+	if err := ownCost(w, dataDir(), time.Now()); err != nil {
+		fmt.Fprintln(w, "cost per hour unknown:", err)
+	}
 	var st State
 	if b, err := os.ReadFile(stateFile()); err == nil && json.Unmarshal(b, &st) == nil {
 		st.clean()

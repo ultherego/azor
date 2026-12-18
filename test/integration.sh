@@ -75,7 +75,12 @@ range_has() { az range "$(date -d '-2 hours' '+%F %H:%M')" now | grep -E "$1" >/
 
 scenario_stop_start() {
 	echo "== stop and start in the same boot"
-	setup stop; start; stopd
+	setup stop; start
+	check "status shows what the running daemon costs" grep -qE '^cost: CPU [0-9.]+% .* memory [1-9][0-9.]* MB now' <<<"$(az status)"
+	stopd
+	check "status shows no cost without a daemon" sh -c "! grep -q '^cost: ' <<E
+$(az status)
+E"
 	check "a clean stop is recorded" has 'daemon stopped'
 	start; stopd
 	check "no interruption after a clean stop" test "$(count 'INTR')" = 0
@@ -148,6 +153,39 @@ printf "%%s\n" "$*" >>"$(dirname "$0")/notified"
 	check "a test can be sent" grep -q 'Azor: test' "$H/bin/notified"
 	az notify off >/dev/null
 	check "off is written" grep -qx 'notify = off' "$H/cfg/azor/azor.conf"
+}
+
+scenario_notify_problems() {
+	echo "== notify problems: a service that fails becomes one notification, not at the start or a shutdown"
+	MODULES="cpu, services" EXTRA="notify = problems" setup problems
+	cat >"$H/bin/systemctl" <<'S'
+#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+"--system is-system-running") cat "$d/system-state" 2>/dev/null || echo running ;;
+"--user is-system-running") echo running ;;
+"--system list-units"*) cat "$d/failed" 2>/dev/null; exit 0 ;;
+"--user list-units"*) exit 0 ;;
+*) exit 1 ;;
+esac
+S
+	printf '#!/bin/sh
+printf "%%s\n" "$*" >>"$(dirname "$0")/notified"
+' >"$H/bin/notify-send"
+	printf '#!/bin/sh
+exit 0
+' >"$H/bin/journalctl"
+	chmod +x "$H/bin/notify-send" "$H/bin/journalctl"
+	echo "old.service loaded failed failed Old" >"$H/bin/failed"
+	start; sleep 2
+	echo "new.service loaded failed failed New" >>"$H/bin/failed"
+	waitfor "notification" test -s "$H/bin/notified"
+	check "the failed service is shown" grep -q 'service failed: new ' "$H/bin/notified"
+	check "what had failed before the start is not" sh -c "! grep -q old '$H/bin/notified'"
+	echo stopping >"$H/bin/system-state"
+	echo "late.service loaded failed failed Late" >>"$H/bin/failed"
+	waitfor "late failure" has 'FAILED late'; sleep 1; stopd
+	check "a failure while shutting down is recorded, not shown" test "$(wc -l <"$H/bin/notified")" = 1
 }
 
 scenario_suspend() {
@@ -351,7 +389,7 @@ scenario_programs() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify suspend snapshot snapshot_config longterm space journal skill compare_raw json programs)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify notify_problems suspend snapshot snapshot_config longterm space journal skill compare_raw json programs)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

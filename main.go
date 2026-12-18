@@ -16,7 +16,7 @@ Usage:
   azor range DURATION       the same until now (e.g. 6h, 7d)
   azor peaks [DURATION]     highest values (default 24h)
   azor events [DURATION]    alerts, gaps and starts (default 24h)
-  azor status               daemon health and storage
+  azor status               daemon health, storage and Azor's own CPU and memory
   azor brief                one short line (for hooks)
   azor hardware             detected sensors and alert limits
   azor desktop              detected desktop, displays and its parts
@@ -35,7 +35,8 @@ Usage:
   azor files                detected configuration files
   azor config               effective configuration
   azor daemon               run the collector (used by systemd)
-  azor notify [on|off|test] desktop notifications for alerts (off by default)
+  azor notify [on|problems|off|test]  desktop notifications for alerts, or for
+                            alerts and failures (off by default)
 
 Times: HH:MM, "YYYY-MM-DD HH:MM", or now. Durations: 30m, 6h, 72h, 7d.
 `

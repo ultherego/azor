@@ -345,6 +345,19 @@ func runDaemon() error {
 	// slow watches settings, services and declared files for changes.
 	seen := map[string]map[string]string{}
 	runs, lastRun, logged, runDur := map[string]run{}, map[string]int64{}, map[string]int64{}, map[string]int64{}
+	// report stores an event of a slow read and keeps it for a notification
+	// when it is a problem. Not the first read: what it finds happened before
+	// the start, at boot or while Azor did not run.
+	var failures []Record
+	started := false
+	report := func(r Record) {
+		store(r)
+		if cfg.NotifyProblems && started {
+			if id, _ := problemOf(r); id != "" {
+				failures = append(failures, r)
+			}
+		}
+	}
 	change := func(kind string, cur map[string]string, t time.Time) {
 		old, known := seen[kind]
 		if cur == nil {
@@ -362,7 +375,7 @@ func runDaemon() error {
 			if kind != "file" {
 				e.Old, e.New = old[k], cur[k]
 			}
-			store(e)
+			report(e)
 		}
 	}
 	var usbIDs map[string]string     // bus/device numbers per USB name, to see reconnects
@@ -463,13 +476,13 @@ func runDaemon() error {
 			var es []Record
 			es, st.Problems = hl.run(t)
 			for _, e := range es {
-				store(e)
+				report(e)
 			}
 		}
 		if klog != nil {
 			es, ok := klog.read(t.Unix())
 			for _, e := range es {
-				store(e)
+				report(e)
 			}
 			unknownKernel = nil
 			if !ok {
@@ -502,7 +515,7 @@ func runDaemon() error {
 				change("timer", cur, t)
 				for k, r := range runs { // every new run is kept, also with the same result
 					if logged[k] != r.Last && before[k] == r.State {
-						store(Record{T: t.Unix(), Type: "event", Kind: "timer", Key: k, Old: r.State, New: r.State, Val: float64(r.Last), Secs: runDur[k]})
+						report(Record{T: t.Unix(), Type: "event", Kind: "timer", Key: k, Old: r.State, New: r.State, Val: float64(r.Last), Secs: runDur[k]})
 					}
 					logged[k] = r.Last
 				}
@@ -633,6 +646,8 @@ func runDaemon() error {
 				change("flatpak", fp, t)
 			}
 		}
+		notified.problems(failures, false)
+		failures = nil
 	}
 	// Facts survive restarts, so a new kernel or driver setting is noticed.
 	if cfg.on("timers") {
@@ -673,6 +688,7 @@ func runDaemon() error {
 		}
 	}
 	slow(now)
+	started = true
 	saveRun() // the kernel messages read now are not read again after a crash
 	devices(now)
 	sessions(now)
