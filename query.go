@@ -350,6 +350,8 @@ func eventLine(r Record) string {
 	switch r.Kind {
 	case "mark":
 		return at + "  MARK   incident marked and snapshot saved"
+	case "snapshot":
+		return at + "  SNAP   " + r.snapshotCause()
 	case "alert":
 		return fmt.Sprintf("%s  ALERT  %s at %.1f %s", at, l, r.Val, u)
 	case "clear":
@@ -831,7 +833,7 @@ func cmdRange(w io.Writer, args []string) error {
 		fmt.Fprintf(w, "Filesystem %s: %.1f -> %.1f %% used\n", describe(k).label, fs[k][0], fs[k][1])
 	}
 	for _, r := range snaps {
-		fmt.Fprintf(w, "Snapshot %s: %s (azor snapshot %s)\n", time.Unix(r.T, 0).Format("01-02 15:04:05"), r.Key, time.Unix(r.T, 0).Format("15:04"))
+		fmt.Fprintf(w, "Snapshot %s: %s (azor snapshot %s)\n", time.Unix(r.T, 0).Format("01-02 15:04:05"), r.snapshotCause(), time.Unix(r.T, 0).Format("15:04"))
 	}
 	fmt.Fprintln(w, "Events:")
 	sortEvents(events)

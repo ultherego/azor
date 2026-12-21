@@ -57,6 +57,9 @@ func (r *Record) clean() {
 		text = func(s string) string { return cleanTo(s, ctxLen) }
 	}
 	r.Kind, r.Key, r.Old, r.New, r.Routine = clean(r.Kind), clean(r.Key), text(r.Old), text(r.New), text(r.Routine)
+	for i, trigger := range r.Triggers {
+		r.Triggers[i] = clean(trigger)
+	}
 	for _, l := range [][]proc{r.CPU, r.Mem, r.Watch, r.Services, r.Desktop, r.System} {
 		cleanProcs(l)
 	}

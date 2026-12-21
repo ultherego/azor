@@ -36,9 +36,10 @@ type Record struct {
 	Key      string             `json:"key,omitempty"`
 	Val      float64            `json:"val,omitempty"`
 	Secs     int64              `json:"secs,omitempty"`
-	Wt       map[string]float64 `json:"wt,omitempty"`      // summaries: seconds behind a metric, when fewer than Secs
-	Src      string             `json:"src,omitempty"`     // long-term records: the day file they come from
-	Routine  string             `json:"routine,omitempty"` // context events: names that start in most minutes anyway
+	Wt       map[string]float64 `json:"wt,omitempty"`       // summaries: seconds behind a metric, when fewer than Secs
+	Src      string             `json:"src,omitempty"`      // long-term records: the day file they come from
+	Routine  string             `json:"routine,omitempty"`  // context events: names that start in most minutes anyway
+	Triggers []string           `json:"triggers,omitempty"` // additional reasons for an automatic snapshot
 }
 
 // share is the part of a record's length that a metric was read in: 1 for

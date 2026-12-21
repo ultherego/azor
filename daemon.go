@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
@@ -289,6 +290,7 @@ func runDaemon() error {
 	}
 	saveSession(dir, cur)
 	snaps := newSnapshots(cfg)
+	loads, fullness := snapshotLoads{}, snapshotLoads{}
 
 	s, ps, a := newSensors(cfg, ""), &procScan{}, newAgg()
 	al := alerts{makeRules(cfg, s.crit), map[string]*alert{}}
@@ -347,17 +349,14 @@ func runDaemon() error {
 	// slow watches settings, services and declared files for changes.
 	seen := map[string]map[string]string{}
 	runs, lastRun, logged, runDur := map[string]run{}, map[string]int64{}, map[string]int64{}, map[string]int64{}
-	// report stores an event of a slow read and keeps it for a notification
-	// when it is a problem. Not the first read: what it finds happened before
-	// the start, at boot or while Azor did not run.
+	// Keep changes found on a live read for incident snapshots and notifications.
+	// The first read may include history from before this daemon started.
 	var failures []Record
 	started := false
 	report := func(r Record) {
 		store(r)
-		if cfg.NotifyProblems && started {
-			if id, _ := problemOf(r); id != "" {
-				failures = append(failures, r)
-			}
+		if started && (cfg.NotifyProblems || cfg.on("snapshots")) && snapshotProblem(r) != "" {
+			failures = append(failures, r)
 		}
 	}
 	change := func(kind string, cur map[string]string, t time.Time) {
@@ -593,7 +592,7 @@ func runDaemon() error {
 				if e.Kind == "desktop" && e.Key == "display server" && e.New == "ended" {
 					sessionEnd = t.Unix()
 				}
-				store(e)
+				report(e)
 			}
 			st.Desktop = dt.scan(t.Sub(desktopAt).Seconds())
 			desktopAt = t
@@ -648,8 +647,6 @@ func runDaemon() error {
 				change("flatpak", fp, t)
 			}
 		}
-		notified.problems(failures, false)
-		failures = nil
 	}
 	// Facts survive restarts, so a new kernel or driver setting is noticed.
 	if cfg.on("timers") {
@@ -795,6 +792,7 @@ func runDaemon() error {
 				store(Record{T: now.Unix(), Type: "event", Kind: "gap", Key: "paused", Secs: int64((d - slept).Seconds())})
 			}
 			a, lastFlush, lastProc = newAgg(), now, now
+			loads.due(nil, 0) // a pause is not evidence that the load continued
 			s.discover()
 			s.cpuBusy()
 			if cfg.on("processes") {
@@ -821,7 +819,8 @@ func runDaemon() error {
 		lastFlush = now
 		avg, max := a.result()
 		a = newAgg()
-		store(Record{T: now.Unix(), Type: "sample", Avg: avg, Max: max, Secs: int64(span.Round(time.Second).Seconds())})
+		span = span.Round(time.Second)
+		store(Record{T: now.Unix(), Type: "sample", Avg: avg, Max: max, Secs: int64(span.Seconds())})
 		var fired []string
 		for _, e := range al.update(now.Unix(), avg, withMax(avg, max)) {
 			store(e)
@@ -838,12 +837,7 @@ func runDaemon() error {
 				st.Alerts = append(st.Alerts, r.Key)
 			}
 		}
-		if cfg.on("snapshots") {
-			if why, ok := snaps.due(now, fired); ok {
-				st.Values = avg
-				store(takeSnapshot(now, why, st, cfg.on("processes"), cfg.SnapTop))
-			}
-		}
+		var fs map[string]float64
 		if d := now.Sub(lastProc.Round(0)); d >= cfg.ProcInterval-cfg.Sample {
 			lastProc = now
 			if cfg.on("processes") {
@@ -860,7 +854,8 @@ func runDaemon() error {
 				store(Record{T: now.Unix(), Type: "procs", MemDef: 3, CPU: st.CPU, Mem: st.Mem, Watch: st.Watch, Services: st.Services, System: st.System})
 			}
 			if cfg.on("disks") || cfg.on("filesystem") {
-				if fs := filesystems(readStr("/proc/self/mounts"), fsUsed); len(fs) > 0 {
+				fs = filesystems(readStr("/proc/self/mounts"), fsUsed)
+				if len(fs) > 0 {
 					for k, v := range fs {
 						fs[k] = round1(v)
 					}
@@ -872,6 +867,37 @@ func runDaemon() error {
 			cur.Last = now.Unix() // so that the next start knows how far this run got
 			saveRun()
 		}
+		if cfg.NotifyProblems {
+			notified.problems(failures, false)
+		}
+		if cfg.on("snapshots") {
+			loadKeys := loads.due(avg, span)
+			var fullKeys []string
+			if fs != nil {
+				fullKeys = fullness.due(fs, snapLoadHold) // filesystem use is read once per process interval
+			}
+			triggers := snapshotTriggers(append(loadKeys, fullKeys...), failures)
+			reason, due := snaps.due(now, fired)
+			if due || len(triggers) > 0 {
+				if !due {
+					reason = autoSnapshot
+				}
+				state := st
+				state.Values = maps.Clone(avg)
+				maps.Copy(state.Values, st.FS)
+				snapshot := takeSnapshot(time.Now(), reason, state, cfg.on("processes"), cfg.SnapTop)
+				snapshot.Triggers = triggers
+				if store(snapshot) == nil {
+					for _, key := range loadKeys {
+						loads[key] = snapshotLoad{saved: true}
+					}
+					for _, key := range fullKeys {
+						fullness[key] = snapshotLoad{saved: true}
+					}
+				}
+			}
+		}
+		failures = nil
 		st.T, st.Values = now.Unix(), avg
 		st.clean()
 		if err := writeAtomic(stateFile(), st); err != nil {

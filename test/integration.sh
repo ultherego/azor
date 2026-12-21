@@ -443,6 +443,36 @@ scenario_json() {
 	check "a bad view is an error" sh -c "! env XDG_STATE_HOME='$H/state' '$ROOT/azor' json nonsense"
 }
 
+scenario_incidents() {
+	echo "== failures trigger one automatic snapshot, with notifications off"
+	MODULES="cpu, memory, journal, snapshots" setup incidents
+	cat >"$H/bin/journalctl" <<'S'
+#!/bin/sh
+[ "$1" = "-k" ] || exit 0
+case "$*" in
+*--after-cursor=reset) exit 0 ;;
+*--after-cursor=old) cat "$(dirname "$0")/faults" 2>/dev/null || true ;;
+*) printf '{"__CURSOR":"old","PRIORITY":"3","MESSAGE":"Out of memory: Killed process 123 (old-run)"}\n' ;;
+esac
+S
+	chmod +x "$H/bin/journalctl"
+	start
+	check "an error found at startup is in the timeline" has 'old-run.*killed: out of memory'
+	check "startup history triggers no snapshot" grep -q '^No snapshots' <<<"$(az snapshots)"
+	cat >"$H/bin/faults.new" <<'J'
+{"__CURSOR":"oom","PRIORITY":"3","MESSAGE":"Out of memory: Killed process 123 (new-run)"}
+{"__CURSOR":"reset","PRIORITY":"3","MESSAGE":"amdgpu: GPU reset begin"}
+J
+	mv "$H/bin/faults.new" "$H/bin/faults"
+	if waitfor "automatic incident snapshot" snap_has 'new-run.*GPU reset'; then
+		check "the latest snapshot shows both failures" latest_has 'cause: .*new-run.*GPU reset'
+	else bad "the latest snapshot shows both failures"; fi
+	check "the snapshot is visible in the timeline" has 'SNAP +.*new-run.*GPU reset'
+	az json snapshots 1h | json_ok snapshots "assert len(d['data']) == 1 and len(d['data'][0]['triggers']) == 2 and 'cpu' in d['data'][0]['avg']" && ok "JSON snapshots has one record with both triggers and metrics" || bad "JSON snapshots has one record with both triggers and metrics"
+	az json events 1h | json_ok events "assert sum(e['kind'] == 'snapshot' for e in d['data']) == 1" && ok "JSON events has one corresponding snapshot entry" || bad "JSON events has one corresponding snapshot entry"
+	stopd
+}
+
 scenario_programs() {
 	echo "== programs: a watched program's start and end, in the order they happened"
 	MODULES="cpu, memory, processes, programs" EXTRA="watch.processes = azorprogtest" setup programs
@@ -461,7 +491,7 @@ scenario_programs() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify notify_problems suspend snapshot snapshot_config mark longterm space journal skill compare_raw json programs)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify notify_problems suspend snapshot snapshot_config mark longterm space journal skill compare_raw json incidents programs)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

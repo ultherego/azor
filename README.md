@@ -81,7 +81,7 @@ See [SECURITY.md](SECURITY.md): what Azor never reads, how names are made safe f
 ## How it works
 
 1. **Record** – a small background service reads the sensors every 2 seconds and stores the average and the peak every 10 seconds.
-2. **Keep** – the data stays on your computer, in `~/.local/state/azor`: every sample for 7 days, then hourly summaries for 30 days and daily ones for 90 days. When an alert starts, Azor also takes a snapshot of who was busy. Reboots, shutdowns, suspends and interruptions are told apart, so a gap in the data has a reason.
+2. **Keep** – the data stays on your computer, in `~/.local/state/azor`: every sample for 7 days, then hourly summaries for 30 days and daily ones for 90 days. Azor automatically takes snapshots of who was busy during incidents. Reboots, shutdowns, suspends and interruptions are told apart, so a gap in the data has a reason.
 3. **Tell** – an optional session-start hook passes one line of current state to the coding agent.
 4. **Ask** – when you ask what happened, the agent runs `azor` to read the history. You can do the same:
 
@@ -90,7 +90,7 @@ azor                      # now
 azor range 12:00 15:00    # what happened between 12:00 and 15:00
 azor events               # alerts, changes, boots, suspends
 azor mark                 # mark an incident and take a snapshot now
-azor snapshot latest      # who was busy at the last alert or mark
+azor snapshot latest      # who was busy when the last snapshot was taken
 azor compare update       # before and after the last update
 azor problems             # what keeps coming back (30 days)
 azor desktop              # detected desktop, displays and restarts
@@ -99,6 +99,16 @@ azor timers               # backups and other scheduled jobs, with 30-day runs
 azor json now             # the same views as JSON, for scripts and agents
 ```
 
-Run `azor mark` in a terminal or bind it to a desktop shortcut. It asks the running daemon for a snapshot and adds a `MARK` entry to `azor events`. Use the timestamp to locate surrounding samples with `azor range`. Manual marks use the `snapshots` module and share its retention.
+### Automatic snapshots
+
+With `snapshots` enabled (the default), Azor takes snapshots in the background. The readings available on each machine determine which conditions it can detect.
+
+- Sustained load triggers a snapshot when CPU, GPU, the GPU video engine or a disk averages at least 90%, or CPU pressure reaches 25%, across consecutive stored samples covering 20 seconds. Another snapshot for that metric requires 20 seconds below its recovery threshold (85% for load and 15% for CPU pressure).
+- A filesystem triggers when reported usage reaches 95% and rearms below 90%. Temperature, RAM and memory or I/O pressure alerts keep their existing limits and follow-up settings.
+- Newly observed failures include kernel-detected crashes, GPU hangs and resets, OOM kills and disk errors, failed services and timers, desktop services restarting after an error, and increases in health counters such as core dumps, throttling and failed suspends. Azor stores related failures found in the same read together. Kernel and health failures are captured when their source is next checked.
+
+`azor events` shows `SNAP` for automatic incident captures, and `azor snapshots` lists the saved details. The snapshot shows the machine at capture time. Use `azor range` to relate it to earlier readings and program events. Recording works with desktop notifications off.
+
+`azor mark` is also available for an incident you want to flag explicitly. It asks the running daemon for a snapshot and adds a `MARK` entry to `azor events`.
 
 Keys, passwords, the clipboard, browsers and shell history are off limits, even if you list them in the configuration. The service runs without root and without internet access, and can write only its own data.

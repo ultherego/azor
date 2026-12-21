@@ -1897,6 +1897,69 @@ func TestSnapshotSettings(t *testing.T) {
 	}
 }
 
+func TestAutomaticSnapshotLoad(t *testing.T) {
+	for _, key := range []string{"cpu", "gpu", "gpu_video", "disk.disk-1.busy", "psi_cpu"} {
+		t.Run(key, func(t *testing.T) {
+			loads := snapshotLoads{}
+			high, low := snapshotLimits(key)
+			step := func(v float64, want bool) {
+				t.Helper()
+				keys := loads.due(map[string]float64{key: v, "disk.disk-1.read": 100}, 10*time.Second)
+				if want && (len(keys) != 1 || keys[0] != key) || !want && len(keys) != 0 {
+					t.Fatalf("value %.1f: due %v, want %t", v, keys, want)
+				}
+			}
+			step(high, false)
+			loads.due(nil, 0) // missing data breaks the streak
+			step(high, false)
+			step(high, true)
+			step(high, true) // a failed write can be retried
+			loads[key] = snapshotLoad{saved: true}
+			step(high, false)
+			step(low-1, false)
+			step(low, false) // a brief dip does not rearm the trigger
+			step(high, false)
+			step(low-1, false)
+			step(low-1, false)
+			step(high, false)
+			step(high, true)
+		})
+	}
+	fs := snapshotLoads{}
+	if got := fs.due(map[string]float64{"fs./dev/disk-1.used": 95}, snapLoadHold); len(got) != 1 {
+		t.Fatalf("full filesystem: %v", got)
+	}
+}
+
+func TestAutomaticSnapshotFailureSources(t *testing.T) {
+	failures := []Record{
+		{Kind: "kernel", Key: "gpu-driver", New: "GPU reset"},
+		{Kind: "kernel", Key: "game", New: "killed: out of memory"},
+		{Kind: "unit", Key: "backup.service", New: unitFailed},
+		{Kind: "timer", Key: "backup", New: "failed (exit-code)"},
+		{Kind: "desktop", Key: "panel", New: "restarted after watchdog"},
+		{Kind: "health", Key: "suspend_failures", Old: "1", New: "2"},
+	}
+	ignored := []Record{
+		{Kind: "fact", Key: "output", New: "60 Hz"},
+		{Kind: "kernel", Key: "hci0", New: "adapter error"},
+		{Kind: "unit", Key: "panel.service", New: unitSession},
+		{Kind: "timer", Key: "backup", New: "success"},
+		{Kind: "desktop", Key: "panel", New: "restarted"},
+		{Kind: "health", Key: "network_errors", Old: "1", New: "2"},
+	}
+	for _, r := range failures {
+		if snapshotProblem(r) == "" {
+			t.Errorf("unexpectedly ignored %+v", r)
+		}
+	}
+	for _, r := range ignored {
+		if snapshotProblem(r) != "" {
+			t.Errorf("unexpected trigger %+v", r)
+		}
+	}
+}
+
 func TestSnapshotRetention(t *testing.T) {
 	p := filepath.Join(t.TempDir(), historyFile)
 	now := time.Unix(100*86400, 0)

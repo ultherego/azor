@@ -7,12 +7,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
-// A snapshot records who was using the computer at an alert or a manual mark.
+// A snapshot records who was using the computer when an incident was noticed.
 // The regular process list is taken once a minute and can miss a short-lived
 // culprit, so an alert takes its own measurement over one second.
 
@@ -24,6 +25,8 @@ const (
 	snapTop        = 10
 	snapKeep       = keepHours // days in the long-term history
 	manualSnapshot = "manual incident"
+	autoSnapshot   = "automatic incident"
+	snapLoadHold   = 20 * time.Second
 )
 
 type snapshots struct {
@@ -57,6 +60,122 @@ func (s *snapshots) due(now time.Time, alerts []string) (reason string, ok bool)
 	return s.reason, true
 }
 
+type snapshotLoad struct {
+	elapsed time.Duration
+	saved   bool
+}
+
+type snapshotLoads map[string]snapshotLoad
+
+func snapshotLimits(key string) (high, low float64) {
+	switch {
+	case key == "cpu" || key == "gpu" || key == "gpu_video" || strings.HasPrefix(key, "disk.") && strings.HasSuffix(key, ".busy"):
+		return 90, 85
+	case key == "psi_cpu":
+		return 25, 15
+	case strings.HasPrefix(key, "fs.") && strings.HasSuffix(key, ".used"):
+		return 95, 90
+	}
+	return 0, 0
+}
+
+// due uses the length of the measured windows. A missing reading breaks the
+// streak. After a successful capture, only sustained recovery rearms a metric.
+func (s snapshotLoads) due(values map[string]float64, span time.Duration) (keys []string) {
+	for key, state := range s {
+		if _, ok := values[key]; !ok {
+			if state.saved {
+				s[key] = snapshotLoad{saved: true}
+			} else {
+				delete(s, key)
+			}
+		}
+	}
+	for key, value := range values {
+		high, low := snapshotLimits(key)
+		if high == 0 {
+			continue
+		}
+		state := s[key]
+		if !state.saved && value < high {
+			delete(s, key)
+			continue
+		}
+		if state.saved && value >= low {
+			if state.elapsed != 0 {
+				s[key] = snapshotLoad{saved: true}
+			}
+			continue
+		}
+		state.elapsed = min(snapLoadHold, state.elapsed+span)
+		if state.elapsed >= snapLoadHold {
+			if state.saved {
+				delete(s, key)
+				continue
+			}
+			keys = append(keys, key)
+		}
+		s[key] = state
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// snapshotProblem also uses failure signals that do not send a notification.
+func snapshotProblem(r Record) string {
+	if _, reason := problemOf(r); reason != "" {
+		return reason
+	}
+	switch r.Kind {
+	case "health":
+		switch r.Key {
+		case "oom_kills", "core_dumps", "pci_fatal", "pci_nonfatal", "memory_ecc_errors", "cpu_throttling", "device_crash_dumps", "suspend_failures":
+			return strings.ReplaceAll(r.Key, "_", " ") + " increased"
+		case "link_width":
+			if strings.HasPrefix(r.New, "reduced") {
+				return "GPU PCIe link " + r.New
+			}
+		}
+	case "desktop":
+		if strings.HasPrefix(r.New, "restarted after ") || strings.HasPrefix(r.New, "restarted automatically ") {
+			return r.Key + ": " + r.New
+		}
+	case "kernel":
+		if strings.HasPrefix(r.New, "GPU page fault") || strings.HasPrefix(r.New, "CPU stall (RCU)") {
+			return r.Key + ": " + r.New
+		}
+	}
+	return ""
+}
+
+func snapshotTriggers(keys []string, failures []Record) (triggers []string) {
+	for _, key := range keys {
+		name, _ := label(key)
+		triggers = append(triggers, name)
+	}
+	for _, r := range failures {
+		if reason := snapshotProblem(r); reason != "" && !slices.Contains(triggers, reason) {
+			triggers = append(triggers, reason)
+		}
+	}
+	return triggers
+}
+
+func (r Record) snapshotCause() string {
+	if len(r.Triggers) == 0 {
+		return r.Key
+	}
+	triggers, more := r.Triggers, ""
+	if len(triggers) > 4 {
+		triggers, more = triggers[:4], fmt.Sprintf("; and %d more", len(triggers)-4)
+	}
+	cause := strings.Join(triggers, "; ") + more
+	if r.Key != autoSnapshot {
+		return r.Key + "; " + cause
+	}
+	return cause
+}
+
 // take measures processes and services over one second.
 func takeSnapshot(t time.Time, reason string, st State, withServices bool, top int) Record {
 	ps, svc, sys := &procScan{}, &svcScan{}, &svcScan{}
@@ -77,11 +196,15 @@ func takeSnapshot(t time.Time, reason string, st State, withServices bool, top i
 	return r
 }
 
-// asEvent also presents manual snapshots as timeline markers. A mark and
-// its snapshot share one stored record and expire together.
+// asEvent presents incident snapshots in the timeline without a second record.
 func (r Record) asEvent() (Record, bool) {
-	if r.Type == "snapshot" && r.Key == manualSnapshot {
-		return Record{V: r.V, T: r.T, Type: "event", Kind: "mark"}, true
+	if r.Type == "snapshot" {
+		if r.Key == manualSnapshot {
+			return Record{V: r.V, T: r.T, Type: "event", Kind: "mark"}, true
+		}
+		if len(r.Triggers) > 0 {
+			return Record{V: r.V, T: r.T, Type: "event", Kind: "snapshot", Key: r.Key, Triggers: r.Triggers}, true
+		}
 	}
 	return r, r.Type == "event"
 }
@@ -158,12 +281,18 @@ func cmdMark(w io.Writer, args []string) error {
 }
 
 func printSnapshot(w io.Writer, r Record) {
-	fmt.Fprintf(w, "Snapshot %s, cause: %s\n", time.Unix(r.T, 0).Format("2006-01-02 15:04:05"), r.Key)
+	fmt.Fprintf(w, "Snapshot %s, cause: %s\n", time.Unix(r.T, 0).Format("2006-01-02 15:04:05"), r.snapshotCause())
 	if r.New != "" {
 		fmt.Fprintln(w, "Active alerts:", r.New)
 	}
 	var vals []string
-	for _, k := range []string{"cpu", "cpu_temp", "mem", "swap", "psi_cpu", "psi_memory", "psi_io", "gpu", "gpu_temp", "gpu_junction", "gpu_mem_temp", "gpu_power", "gpu_vram_mb", "disk_temp"} {
+	keys := []string{"cpu", "cpu_temp", "mem", "swap", "psi_cpu", "psi_memory", "psi_io", "gpu", "gpu_video", "gpu_temp", "gpu_junction", "gpu_mem_temp", "gpu_power", "gpu_vram_mb", "disk_temp"}
+	for _, k := range sortedKeys(r.Avg) {
+		if strings.HasPrefix(k, "disk.") && strings.HasSuffix(k, ".busy") || strings.HasPrefix(k, "fs.") {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range keys {
 		if v, ok := r.Avg[k]; ok {
 			l, u := label(k)
 			vals = append(vals, fmt.Sprintf("%s %.1f %s", l, v, u))
@@ -213,12 +342,12 @@ func cmdSnapshots(w io.Writer, args []string) error {
 	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].T < list[j].T })
 	if len(list) == 0 {
-		fmt.Fprintln(w, "No snapshots. They are taken on alerts or with azor mark.")
+		fmt.Fprintln(w, "No snapshots. Azor takes them on alerts, sustained load, low disk space, failures or with azor mark.")
 		return nil
 	}
 	if pick == "" {
 		for i, r := range list {
-			fmt.Fprintf(w, "%3d  %s  %s\n", i+1, time.Unix(r.T, 0).Format("01-02 15:04:05"), r.Key)
+			fmt.Fprintf(w, "%3d  %s  %s\n", i+1, time.Unix(r.T, 0).Format("01-02 15:04:05"), r.snapshotCause())
 		}
 		fmt.Fprintln(w, "Show one: azor snapshot latest | N | HH:MM")
 		return nil
