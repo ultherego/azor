@@ -738,6 +738,9 @@ func runDaemon() error {
 			state := st
 			if avg, _ := a.result(); len(avg) > 0 {
 				state.Values = avg
+			} else if len(state.Values) == 0 {
+				// A mark can arrive before the first sampling tick.
+				state.Values = s.read()
 			}
 			if err := store(takeSnapshot(at, manualSnapshot, state, cfg.on("processes"), cfg.SnapTop)); err != nil {
 				replyMark(conn, markResult{Error: "could not save the snapshot; see azor status"})

@@ -57,7 +57,11 @@ start() {
 	rm -f "$H/run/azor/state.json"
 	"${ENV[@]}" "$ROOT/azor" daemon 2>>"$H/err" &
 	PID=$!
-	waitfor "state" test -f "$H/run/azor/state.json"
+	if [ "$#" -gt 0 ]; then
+		waitfor "$@"
+	else
+		waitfor "state" test -f "$H/run/azor/state.json"
+	fi
 }
 waitfor() { # waitfor what command...: up to 30 s
 	local what=$1; shift
@@ -417,6 +421,13 @@ scenario_mark() {
 	if output=$(az mark 2>&1); then bad "mark honours the disabled snapshots module"
 	else check "mark honours the disabled snapshots module" grep -q 'snapshots are disabled' <<<"$output"; fi
 	check "a rejected mark stays out of the history" test "$(count 'MARK +incident marked')" = 0
+	stopd
+
+	EXTRA=$'sample = 15s\ninterval = 1m' setup mark_cold
+	start "mark socket" test -S "$H/run/azor/mark.sock"
+	check "a mark works before the first periodic sample" az mark
+	az json snapshots 1h | json_ok snapshots "assert len(d['data']) == 1 and {'cpu', 'mem'} <= d['data'][0].get('avg', {}).keys()"; [ $? -eq 0 ] && ok "the startup snapshot has CPU and RAM readings" || bad "the startup snapshot has CPU and RAM readings"
+	check "the periodic sampler has not written yet" test "$(az export 1h | grep -c '"type":"sample"')" -eq 0
 	stopd
 }
 
