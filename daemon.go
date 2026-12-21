@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -233,7 +234,7 @@ func runDaemon() error {
 			st.WriteSince, st.WriteError = since, "writing failed before the last start"
 		}
 	}
-	store := func(r Record) {
+	store := func(r Record) error {
 		if err := appendRecord(dir, r); err != nil {
 			if st.WriteSince == 0 {
 				st.WriteSince = r.T
@@ -243,7 +244,7 @@ func runDaemon() error {
 				}
 			}
 			st.WriteError = err.Error()
-			return
+			return err
 		}
 		if st.WriteSince != 0 { // the time in between is missing from the history
 			from := st.WriteSince - 1
@@ -258,6 +259,7 @@ func runDaemon() error {
 			}
 		}
 		lastSaved = r.T
+		return nil
 	}
 	now := time.Now()
 	sleep := newSleepWatch() // from the same moment as the first interval
@@ -697,6 +699,16 @@ func runDaemon() error {
 	lastMono := monoMillis() // the monotonic clock at the last sample, before any suspend
 	tk := time.NewTicker(cfg.Sample)
 	defer tk.Stop()
+	var marks chan *net.UnixConn
+	if listener, err := listenMarks(); err != nil {
+		fmt.Fprintln(os.Stderr, "azor: manual snapshots:", err)
+	} else {
+		defer listener.Close()
+		markStop := make(chan struct{})
+		defer close(markStop)
+		marks = make(chan *net.UnixConn)
+		go acceptMarks(listener, marks, markStop)
+	}
 	for {
 		select {
 		case <-stop:
@@ -717,6 +729,22 @@ func runDaemon() error {
 			store(Record{T: cur.Last, Type: "event", Kind: kind, New: why})
 			saveRun()
 			return nil
+		case conn := <-marks:
+			at := time.Now()
+			if !cfg.on("snapshots") {
+				replyMark(conn, markResult{Error: "snapshots are disabled in the daemon configuration"})
+				continue
+			}
+			state := st
+			if avg, _ := a.result(); len(avg) > 0 {
+				state.Values = avg
+			}
+			if err := store(takeSnapshot(at, manualSnapshot, state, cfg.on("processes"), cfg.SnapTop)); err != nil {
+				replyMark(conn, markResult{Error: "could not save the snapshot; see azor status"})
+			} else {
+				replyMark(conn, markResult{Time: at.Unix()})
+			}
+			continue
 		case <-tk.C:
 		}
 		// Round(0) drops the monotonic clock, which stops during suspend.

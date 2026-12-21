@@ -1,24 +1,29 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 )
 
-// A snapshot records who was using the computer at the moment of an alert.
+// A snapshot records who was using the computer at an alert or a manual mark.
 // The regular process list is taken once a minute and can miss a short-lived
 // culprit, so an alert takes its own measurement over one second.
 
 // Defaults; azor.conf can change them (snapshot.cooldown, snapshot.followup,
 // snapshot.top, snapshot.retention).
 const (
-	snapCooldown = time.Minute      // at most one snapshot per minute
-	snapFollowUp = 10 * time.Second // a second look: is it still going on?
-	snapTop      = 10
-	snapKeep     = keepHours // days in the long-term history
+	snapCooldown   = time.Minute      // at most one snapshot per minute
+	snapFollowUp   = 10 * time.Second // a second look: is it still going on?
+	snapTop        = 10
+	snapKeep       = keepHours // days in the long-term history
+	manualSnapshot = "manual incident"
 )
 
 type snapshots struct {
@@ -70,6 +75,86 @@ func takeSnapshot(t time.Time, reason string, st State, withServices bool, top i
 		r.System = notable(sys.scan(systemCgroup, secs), 3)
 	}
 	return r
+}
+
+// asEvent also presents manual snapshots as timeline markers. A mark and
+// its snapshot share one stored record and expire together.
+func (r Record) asEvent() (Record, bool) {
+	if r.Type == "snapshot" && r.Key == manualSnapshot {
+		return Record{V: r.V, T: r.T, Type: "event", Kind: "mark"}, true
+	}
+	return r, r.Type == "event"
+}
+
+type markResult struct {
+	Time  int64  `json:"time,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+func markSocket() string {
+	return filepath.Join(filepath.Dir(stateFile()), "mark.sock")
+}
+
+// listenMarks is called with the daemon lock held. A socket can be left by
+// an interrupted run. Only replace a socket, never another kind of file.
+func listenMarks() (*net.UnixListener, error) {
+	path := markSocket()
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	return net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+}
+
+// Each connection requests one snapshot. The socket is in Azor's private
+// directory and there is no request body. Only the daemon writes history.
+func acceptMarks(listener *net.UnixListener, pending chan<- *net.UnixConn, stop <-chan struct{}) {
+	for {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			return
+		}
+		select {
+		case pending <- conn:
+		case <-stop:
+			conn.Close()
+			return
+		}
+	}
+}
+
+func replyMark(conn *net.UnixConn, result markResult) {
+	defer conn.Close()
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	json.NewEncoder(conn).Encode(result)
+}
+
+func cmdMark(w io.Writer, args []string) error {
+	if len(args) != 0 {
+		return fmt.Errorf("usage: azor mark")
+	}
+	conn, err := net.DialTimeout("unix", markSocket(), time.Second)
+	if err != nil {
+		return fmt.Errorf("cannot reach the daemon for a snapshot: %w", err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return err
+	}
+	var result markResult
+	if err := json.NewDecoder(io.LimitReader(conn, 1024)).Decode(&result); err != nil {
+		return fmt.Errorf("mark not confirmed; check azor snapshots: %w", err)
+	}
+	if result.Error != "" {
+		return fmt.Errorf("%s", clean(result.Error))
+	}
+	if result.Time <= 0 {
+		return fmt.Errorf("daemon did not confirm the mark")
+	}
+	_, err = fmt.Fprintf(w, "Incident marked at %s; snapshot saved. See azor snapshot latest.\n",
+		time.Unix(result.Time, 0).Format("2006-01-02 15:04:05"))
+	return err
 }
 
 func printSnapshot(w io.Writer, r Record) {
@@ -128,7 +213,7 @@ func cmdSnapshots(w io.Writer, args []string) error {
 	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].T < list[j].T })
 	if len(list) == 0 {
-		fmt.Fprintln(w, "No snapshots. They are taken when an alert starts.")
+		fmt.Fprintln(w, "No snapshots. They are taken on alerts or with azor mark.")
 		return nil
 	}
 	if pick == "" {

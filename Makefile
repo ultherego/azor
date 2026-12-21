@@ -1,6 +1,7 @@
 export CGO_ENABLED = 0
 BIN = $(HOME)/.local/bin/azor
 UNIT = $(HOME)/.config/systemd/user/azor.service
+INSTALL_SKILL ?= 1
 
 .PHONY: build test integration check install uninstall
 build:
@@ -19,7 +20,9 @@ install: check build
 	systemctl --user daemon-reload
 	systemctl --user enable azor.service
 	systemctl --user restart azor.service
+ifeq ($(INSTALL_SKILL),1)
 	$(BIN) install-skill
+endif
 # Recorded data in ~/.local/state/azor is kept; remove it by hand if wanted.
 uninstall:
 	-systemctl --user disable --now azor.service

@@ -347,17 +347,78 @@ scenario_journal() {
 }
 
 scenario_skill() {
-	echo "== install-skill: a plain file, the same as the skill in the repository"
-	setup skill
-	local o; o=$(az install-skill)
-	check "the skill file is installed" cmp -s "$H/.claude/skills/azor/SKILL.md" claude/azor/SKILL.md
-	check "a second run changes nothing" grep -q 'up to date' <<<"$(az install-skill)"
+	echo "== install-skill detects Claude Code and Codex independently"
+	install_detected() { vars; "${ENV[@]}" PATH="$H/bin" "$ROOT/azor" install-skill "$@"; }
+	add_agent() { printf '#!/bin/sh\nexit 1\n' >"$H/bin/$1"; chmod +x "$H/bin/$1"; }
+	setup no_agents
+	check "installation succeeds without either agent" install_detected
+	check "no Claude Code directory when neither agent is found" test ! -e "$H/.claude"
+	check "no Codex directory when neither agent is found" test ! -e "$H/.agents"
+
+	setup skill_claude
+	add_agent claude
+	local o; o=$(install_detected)
+	check "the Claude Code skill file is installed" cmp -s "$H/.claude/skills/azor/SKILL.md" claude/azor/SKILL.md
+	check "only Claude Code gets a skill when Codex is absent" test ! -e "$H/.agents"
+	check "a second run changes nothing" grep -q 'up to date' <<<"$(install_detected)"
 	local hook; hook=$(sed -n '/"hooks": {/,/} ] } ] }/p' <<<"$o")
 	check "the printed hook is valid JSON with the full path" python3 -c "import json,sys; h=json.loads('{'+sys.argv[1]+'}'); c=h['hooks']['SessionStart'][0]['hooks'][0]['command']; assert c.startswith('\"/') and c.endswith('brief 2>/dev/null || true'), c" "$hook"
 	check "settings.json is not created" test ! -e "$H/.claude/settings.json"
+
+	setup skill_codex
+	add_agent codex
+	check "the Codex-only installation succeeds" install_detected
+	check "the Codex skill file is installed" cmp -s "$H/.agents/skills/azor/SKILL.md" claude/azor/SKILL.md
+	check "only Codex gets a skill when Claude Code is absent" test ! -e "$H/.claude"
+	check "Codex configuration is not created" test ! -e "$H/.codex/config.toml"
+	printf '\nold instructions\n' >>"$H/.agents/skills/azor/SKILL.md"
+	check "an older managed Codex skill can be updated" install_detected
+	check "the updated Codex skill matches the bundle" cmp -s "$H/.agents/skills/azor/SKILL.md" claude/azor/SKILL.md
+
+	setup skill_both
+	add_agent claude; add_agent codex
+	check "installation succeeds with both agents" install_detected
+	check "Claude Code gets its own copy" cmp -s "$H/.claude/skills/azor/SKILL.md" claude/azor/SKILL.md
+	check "Codex gets its own copy" cmp -s "$H/.agents/skills/azor/SKILL.md" claude/azor/SKILL.md
+	check "the two files are independent" test ! "$H/.claude/skills/azor/SKILL.md" -ef "$H/.agents/skills/azor/SKILL.md"
+	local custom=$'---\nname: azor\n---\nLocally managed instructions.'
+	printf '%s\n' "$custom" >"$H/.agents/skills/azor/SKILL.md"
+	if o=$(install_detected 2>&1); then bad "an independently managed Codex skill is skipped"
+	else check "an independently managed Codex skill is skipped" grep -q 'managed separately' <<<"$o"; fi
+	check "a local Codex skill stays intact" test "$(cat "$H/.agents/skills/azor/SKILL.md")" = "$custom"
+
+	setup skill_explicit
+	check "explicit selection works regardless of PATH" install_detected codex
+	check "explicit Codex selection installs the skill" cmp -s "$H/.agents/skills/azor/SKILL.md" claude/azor/SKILL.md
 }
 
 json_ok() { python3 -c "import json,sys; d=json.load(sys.stdin); assert d['azor_json']==1 and d['kind']=='$1', d.get('kind'); $2"; }
+
+scenario_mark() {
+	echo "== manual marks save snapshots and appear in the timeline"
+	setup mark
+	local output
+	if output=$(az mark 2>&1); then bad "a stopped daemon cannot confirm a mark"
+	else check "a stopped daemon cannot confirm a mark" grep -q 'cannot reach the daemon' <<<"$output"; fi
+	start
+	if output=$(az mark); then check "mark confirms the saved snapshot" grep -q 'Incident marked .*snapshot saved' <<<"$output"
+	else bad "mark confirms the saved snapshot"; fi
+	check "events lists the manual marker" has 'MARK +incident marked and snapshot saved'
+	check "the latest snapshot was taken for the manual mark" latest_has 'cause: manual incident'
+	az json events 1h | json_ok events "assert sum(e['kind']=='mark' for e in d['data']) == 1"; [ $? -eq 0 ] && ok "JSON events lists the marker once" || bad "JSON events lists the marker once"
+	az json snapshots 1h | json_ok snapshots "assert len(d['data']) == 1 and d['data'][0]['key']=='manual incident'"; [ $? -eq 0 ] && ok "JSON snapshots lists the snapshot once" || bad "JSON snapshots lists the snapshot once"
+	killd
+	start
+	check "mark works after the daemon recovers from an interruption" az mark
+	stopd
+	check "both marks remain in the history" test "$(count 'MARK +incident marked')" = 2
+
+	MODULES="cpu, memory" setup mark_disabled; start
+	if output=$(az mark 2>&1); then bad "mark honours the disabled snapshots module"
+	else check "mark honours the disabled snapshots module" grep -q 'snapshots are disabled' <<<"$output"; fi
+	check "a rejected mark stays out of the history" test "$(count 'MARK +incident marked')" = 0
+	stopd
+}
 
 scenario_json() {
 	echo "== JSON views and export"
@@ -389,7 +450,7 @@ scenario_programs() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify notify_problems suspend snapshot snapshot_config longterm space journal skill compare_raw json programs)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(stop_start interrupted boot logout logout_lingering notify notify_problems suspend snapshot snapshot_config mark longterm space journal skill compare_raw json programs)
 for s in "${scenarios[@]}"; do "scenario_$s"; done
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

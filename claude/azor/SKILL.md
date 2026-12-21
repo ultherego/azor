@@ -3,9 +3,11 @@ name: azor
 description: Local desktop telemetry history recorded by Azor. Use when the user asks what happened on the computer earlier, why fans were loud or which fan is loud, why it was hot, slow or stuttering, what used CPU, GPU, VRAM, RAM, disk or network at some time, what changed (packages, configuration, kernel, services), whether an update made things worse, why the computer froze, rebooted or slept, what woke it from sleep, why a program or game crashed or was killed, whether the GPU hung or reset, whether a disk had I/O errors, what keeps happening, whether a reboot is needed, whether a disk reports health (SMART) warnings, whether a backup or other timer ran, whether the desktop, compositor or panel restarted, whether a USB device, a Bluetooth device or a network link dropped, whether a Flatpak was updated, which refresh rate is set, how long the boot took, or about current load and temperatures.
 ---
 
+<!-- Managed by azor install-skill. -->
+
 # Azor
 
-Azor is a small daemon that records the computer's state every few seconds, also when Claude is not running. A hook gives one line at session start; this skill is for everything deeper. Query Azor, do not guess, and do not fill gaps with assumptions.
+Azor is a small daemon that records the computer's state every few seconds, also when the coding agent is not running. An optional hook gives one line at session start; this skill is for everything deeper. Query Azor, do not guess, and do not fill gaps with assumptions.
 
 ## Commands
 
@@ -19,7 +21,8 @@ Azor is a small daemon that records the computer's state every few seconds, also
 | problems now: reboot needed, out-of-memory kills, device errors, `.pacnew`, boot time | `azor health` |
 | desktop: display server, monitors and modes, versions, what its parts use | `azor desktop` |
 | backups and other timers, with runs and failures over 30 days | `azor timers` |
-| who was busy when an alert started | `azor snapshots`, `azor snapshot latest` or `azor snapshot HH:MM` |
+| mark an incident and take a snapshot | `azor mark` |
+| who was busy at an alert or a manual mark | `azor snapshots`, `azor snapshot latest` or `azor snapshot HH:MM` |
 | did an update or a reboot change things | `azor compare update`, `azor compare boots`, `azor compare FROM1 TO1 FROM2 TO2` |
 | crashes and kills of programs, GPU hangs, disk and USB errors (from kernel messages) | `azor events 24h` (`kernel` lines), `azor problems` |
 | what woke the computer from suspend | `azor events 24h` (`sleep … (wake: …)` lines) |
@@ -37,7 +40,7 @@ Spans: `azor snapshots` defaults to 7 days, `azor problems` to 30, and `azor eve
 
 `azor export` writes one JSON record per line. A `procs` record holds either the desktop parts (`desktop`) or the process and service lists (`top_cpu`, `top_mem`, `services`, `system`), so a minute with a desktop running has two of them: average a field only over the records that have it, or the missing ones count as 0 and halve the result.
 
-Inside a sandbox (such as Claude Code's), `azor desktop` and `azor timers` may not reach the session bus or the compositor: missing `display_server` or `output` lines, or `UNKNOWN: user timers could not be read`, then mean "not readable from here", not "absent". `azor` itself reads the daemon's saved state and is not affected; ask the user before running a command outside the sandbox.
+Inside a coding agent's sandbox, `azor desktop` and `azor timers` may not reach the session bus or the compositor: missing `display_server` or `output` lines, or `UNKNOWN: user timers could not be read`, then mean "not readable from here", not "absent". The sandbox may also block the local socket used by `azor mark`. Ask the user before running a command outside the sandbox.
 
 HH:MM means its latest past occurrence; a range of HH:MM times under a day that reaches past now ends now (`azor range 12:00 15:00` at 14:00 is today 12:00 until now, and says so). Check the `Range` line for the dates actually used. Durations such as `24h` or `7d` count back from now. Every sample is kept for the retention (7 days by default); older periods have hourly summaries for 30 days and daily ones for 90 days. `azor range`, `peaks`, `compare` and `events` read them for the part of a range before the oldest samples and say so ("N samples and M hourly or daily summaries"); summaries hold averages, peaks and events, but no processes, services or idle split. All history stays under `max_disk` (200 MB by default); when it would not, the oldest days lose their samples early and, if still needed, the oldest summaries go.
 
@@ -45,7 +48,7 @@ HH:MM means its latest past occurrence; a range of HH:MM times under a day that 
 
 1. Turn the user's words into a range and say which range you used. "Yesterday evening" is a guess; state it.
 2. Run `azor range`. Read its first lines before the numbers: coverage and notes tell how much of the range has data.
-3. Read `azor events` for the same range. Put alerts, changes, boots, suspends, gaps and failures in time order and look at what came just before the symptom. If an alert has a snapshot, read it: it names who was busy at that moment.
+3. Read `azor events` for the same range. Put alerts, changes, boots, suspends, gaps, manual `MARK` entries and failures in time order and look at what came just before the symptom. Read the associated snapshot for an alert or manual mark: it names who was busy at that moment.
 4. Look at processes and services in the range: which ones peaked, and when.
 5. Separate what was measured from what you conclude. Give times and numbers. A coincidence in time is not proof of a cause; say so.
 6. For fans, noise or disks, first check that the source is on: the `Not enabled` line of `azor health` names every missing source (`azor hardware` shows fans and SATA temperatures, not smartd). Then say what cannot be answered, show the commands from `azor docs` for that source, including installing its package when it is missing (`smartd … is not installed`, no `sensors-detect`), and ask the user to run them in a separate terminal (they need sudo; never run them yourself), followed by `systemctl --user restart azor`. Do not guess from the sensors that remain.

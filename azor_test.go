@@ -1984,27 +1984,28 @@ func TestInstallSkill(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	p := filepath.Join(home, ".claude", "skills", "azor", "SKILL.md")
+	args := []string{"claude"}
 	var out bytes.Buffer
-	if err := cmdInstallSkill(&out); err != nil || !strings.Contains(out.String(), "installed") || !strings.Contains(out.String(), `brief 2>/dev/null || true`) {
+	if err := cmdInstallSkill(&out, args); err != nil || !strings.Contains(out.String(), "installed") || !strings.Contains(out.String(), `brief 2>/dev/null || true`) {
 		t.Fatal(err, out.String())
 	}
 	if b, _ := os.ReadFile(p); !bytes.Equal(b, skillText) || !isAzorSkill(b) {
 		t.Fatal("not the built-in skill")
 	}
 	out.Reset()
-	if cmdInstallSkill(&out); !strings.Contains(out.String(), "up to date") {
+	if cmdInstallSkill(&out, args); !strings.Contains(out.String(), "up to date") {
 		t.Fatal(out.String())
 	}
 	os.WriteFile(p, []byte("---\nname: azor\ndescription: old\n---\nold text\n"), 0o644) // an older version
 	out.Reset()
-	if err := cmdInstallSkill(&out); err != nil || !strings.Contains(out.String(), "installed") {
+	if err := cmdInstallSkill(&out, args); err != nil || !strings.Contains(out.String(), "installed") {
 		t.Fatal(err, out.String())
 	}
 	if b, _ := os.ReadFile(p); !bytes.Equal(b, skillText) {
 		t.Fatal("older version not updated")
 	}
 	os.WriteFile(p, []byte("---\nname: other\n---\nmine\n"), 0o644) // someone else's
-	if err := cmdInstallSkill(io.Discard); err == nil {
+	if err := cmdInstallSkill(io.Discard, args); err == nil {
 		t.Fatal("a foreign SKILL.md overwritten")
 	}
 	if b, _ := os.ReadFile(p); string(b) != "---\nname: other\n---\nmine\n" {
@@ -2021,7 +2022,7 @@ func TestInstallSkill(t *testing.T) {
 	link := filepath.Join(home, ".claude", "skills", "azor")
 	os.Symlink(target, link)
 	out.Reset()
-	if err := cmdInstallSkill(&out); err != nil || !strings.Contains(out.String(), "removed the old link") {
+	if err := cmdInstallSkill(&out, args); err != nil || !strings.Contains(out.String(), "removed the old link") {
 		t.Fatal(err, out.String())
 	}
 	if i, err := os.Lstat(link); err != nil || !i.IsDir() {
@@ -2034,7 +2035,7 @@ func TestInstallSkill(t *testing.T) {
 	// CLAUDE_CONFIG_DIR moves the whole configuration
 	cfg := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
-	if err := cmdInstallSkill(io.Discard); err != nil {
+	if err := cmdInstallSkill(io.Discard, args); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg, "skills", "azor", "SKILL.md")); err != nil {

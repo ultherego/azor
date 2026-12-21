@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -16,23 +18,54 @@ var skillText []byte
 //go:embed DOCS.md
 var docsText []byte
 
-// skillDir is where Claude Code looks for this skill. CLAUDE_CONFIG_DIR moves
-// Claude Code's whole configuration, so it is followed too.
-func skillDir() string {
-	base := os.Getenv("CLAUDE_CONFIG_DIR")
-	if base == "" {
-		base = filepath.Join(os.Getenv("HOME"), ".claude")
+const managedSkill = "<!-- Managed by azor install-skill. -->"
+
+func cmdInstallSkill(w io.Writer, args []string) error {
+	var agents []string
+	switch {
+	case len(args) == 0:
+		for _, agent := range []string{"claude", "codex"} {
+			if _, err := exec.LookPath(agent); err == nil {
+				agents = append(agents, agent)
+			}
+		}
+		if len(agents) == 0 {
+			fmt.Fprintln(w, "Claude Code and Codex were not found on PATH. Use azor install-skill claude or codex to select one explicitly.")
+			return nil
+		}
+	case len(args) == 1 && (args[0] == "claude" || args[0] == "codex"):
+		agents = args
+	default:
+		return fmt.Errorf("usage: azor install-skill [claude|codex]")
 	}
-	return filepath.Join(base, "skills", "azor")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, agent := range agents {
+		base := filepath.Join(home, ".agents")
+		if agent == "claude" {
+			base = os.Getenv("CLAUDE_CONFIG_DIR")
+			if base == "" {
+				base = filepath.Join(home, ".claude")
+			}
+		}
+		if err := installSkill(w, filepath.Join(base, "skills", "azor"), agent == "claude"); err != nil {
+			failures = append(failures, fmt.Errorf("%s skill: %w", agent, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
-// cmdInstallSkill writes the skill built into this binary as a plain file.
-// A link left by an older installation is replaced by the file; its target
-// is not touched. A SKILL.md that is not Azor's is never overwritten.
-func cmdInstallSkill(w io.Writer) error {
-	dir := skillDir()
+// The original Claude installer also updates legacy Azor skills and replaces
+// its old directory link. Codex installs preserve independently managed skills.
+func installSkill(w io.Writer, dir string, claude bool) error {
 	p := filepath.Join(dir, "SKILL.md")
 	if i, err := os.Lstat(dir); err == nil && i.Mode()&os.ModeSymlink != 0 {
+		if !claude {
+			return fmt.Errorf("%s is a link; manage it at its target", short(dir))
+		}
 		if err := os.Remove(dir); err != nil { // the link only
 			return err
 		}
@@ -50,27 +83,39 @@ func cmdInstallSkill(w io.Writer) error {
 		}
 		if bytes.Equal(old, skillText) {
 			fmt.Fprintln(w, short(p), "is up to date")
-			printHook(w)
+			if claude {
+				printHook(w)
+			}
 			return nil
 		}
-		if !isAzorSkill(old) {
-			return fmt.Errorf("%s is not Azor's skill; nothing was changed", short(p))
+		if !isAzorSkill(old) || (!claude && !bytes.Contains(old, []byte(managedSkill))) {
+			return fmt.Errorf("%s is managed separately; nothing was changed", short(p))
 		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, skillText, 0o644); err != nil {
-		os.Remove(tmp)
+	tmp, err := os.CreateTemp(dir, ".SKILL-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(skillText)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), p); err != nil {
 		return err
 	}
 	fmt.Fprintln(w, "installed", short(p))
-	printHook(w)
+	if claude {
+		printHook(w)
+	}
 	return nil
 }
 

@@ -130,7 +130,11 @@ func cmdJSON(w io.Writer, args []string) error {
 		}
 		out := []Record{}
 		err = loadAll(dataDir(), from, to, func(r Record) {
-			if r.Type == strings.TrimSuffix(what, "s") {
+			if what == "events" {
+				if event, ok := r.asEvent(); ok {
+					out = append(out, event)
+				}
+			} else if r.Type == "snapshot" {
 				out = append(out, r)
 			}
 		})

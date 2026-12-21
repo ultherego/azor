@@ -20,7 +20,8 @@ Usage:
   azor brief                one short line (for hooks)
   azor hardware             detected sensors and alert limits
   azor desktop              detected desktop, displays and its parts
-  azor snapshots [SPAN]     snapshots taken when alerts started
+  azor mark                 mark an incident and take a snapshot now
+  azor snapshots [SPAN]     snapshots taken on alerts or manual marks
   azor snapshot latest|N|HH:MM  one snapshot in detail
   azor compare update|boots  before/after the last update, or the last two boots
   azor compare FROM1 TO1 FROM2 TO2  any two ranges
@@ -31,7 +32,7 @@ Usage:
   azor docs                 optional sources: what to install or enable as root
   azor timers               scheduled jobs and their last result
   azor init                 create ~/.config/azor/azor.conf
-  azor install-skill        put the Claude Code skill in ~/.claude/skills/azor
+  azor install-skill [claude|codex]  install for agents found on PATH or select one
   azor files                detected configuration files
   azor config               effective configuration
   azor daemon               run the collector (used by systemd)
@@ -88,6 +89,8 @@ func main() {
 		err = cmdDesktop(os.Stdout)
 	case "health":
 		err = cmdHealth(os.Stdout)
+	case "mark":
+		err = cmdMark(os.Stdout, args)
 	case "snapshots", "snapshot":
 		err = cmdSnapshots(os.Stdout, os.Args[2:])
 	case "compare":
@@ -103,7 +106,7 @@ func main() {
 	case "init":
 		err = cmdInit(os.Stdout)
 	case "install-skill":
-		err = cmdInstallSkill(os.Stdout)
+		err = cmdInstallSkill(os.Stdout, args)
 	case "files":
 		err = cmdFiles(os.Stdout)
 	case "config":

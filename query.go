@@ -348,6 +348,8 @@ func eventLine(r Record) string {
 	at := time.Unix(when(r), 0).Format("01-02 15:04:05")
 	l, u := label(r.Key)
 	switch r.Kind {
+	case "mark":
+		return at + "  MARK   incident marked and snapshot saved"
 	case "alert":
 		return fmt.Sprintf("%s  ALERT  %s at %.1f %s", at, l, r.Val, u)
 	case "clear":
@@ -1063,8 +1065,8 @@ func cmdEvents(w io.Writer, args []string) error {
 	}
 	var es []Record
 	err = loadAll(dataDir(), from, to, func(r Record) { // also the long-term copy, like azor json events
-		if r.Type == "event" {
-			es = append(es, r)
+		if event, ok := r.asEvent(); ok {
+			es = append(es, event)
 		}
 	})
 	sortEvents(es)
